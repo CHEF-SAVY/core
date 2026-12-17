@@ -251,7 +251,11 @@ pub(crate) struct SorobanEventStreamer {
 
 impl SorobanEventStreamer {
     /// Creates a streamer from a single endpoint (backwards compatible).
-    pub(crate) fn new(rpc_url: impl Into<String>, contract_ids: Vec<String>, start_ledger: u64) -> Self {
+    pub(crate) fn new(
+        rpc_url: impl Into<String>,
+        contract_ids: Vec<String>,
+        start_ledger: u64,
+    ) -> Self {
         Self::with_urls(vec![rpc_url.into()], contract_ids, start_ledger)
     }
 
@@ -259,7 +263,11 @@ impl SorobanEventStreamer {
     ///
     /// The first URL is used until it fails; subsequent polls then start from
     /// the endpoint that last succeeded.
-    pub(crate) fn with_urls(rpc_urls: Vec<String>, contract_ids: Vec<String>, start_ledger: u64) -> Self {
+    pub(crate) fn with_urls(
+        rpc_urls: Vec<String>,
+        contract_ids: Vec<String>,
+        start_ledger: u64,
+    ) -> Self {
         Self {
             rpc_urls,
             active_url: 0,
