@@ -223,28 +223,24 @@ pub fn write_state_blocking(path: &Path, doc: &StateDocument) -> Result<()> {
     use std::io::Write;
 
     let raw = serde_json::to_string_pretty(doc).context("failed to serialize state document")?;
-
+    
     // Issue #444: use a unique temp file name to prevent collisions between
     // concurrent writers (async state writer, save_cursors, reload migration, etc.)
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)
         .with_context(|| format!("failed to create directory '{}'", parent.display()))?;
-
+    
     let mut temp_file = tempfile::NamedTempFile::new_in(parent)
         .with_context(|| format!("failed to create temp file in '{}'", parent.display()))?;
-
-    temp_file
-        .write_all(raw.as_bytes())
+    
+    temp_file.write_all(raw.as_bytes())
         .with_context(|| format!("failed to write temp state file"))?;
-    temp_file
-        .as_file()
-        .sync_all()
+    temp_file.as_file().sync_all()
         .with_context(|| format!("failed to fsync temp state file"))?;
-
-    temp_file
-        .persist(path)
+    
+    temp_file.persist(path)
         .with_context(|| format!("failed to rename state file to '{}'", path.display()))?;
-
+    
     sync_parent_dir(path)?;
     Ok(())
 }
