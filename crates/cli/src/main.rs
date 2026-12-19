@@ -1028,36 +1028,24 @@ async fn main() -> Result<()> {
 
         Command::Cursors { ref action, force } => {
             let cfg = load_config(&cli)?;
-            let cursor_file = cfg.cursor_file.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("cursor_file is not set in the config; no cursors to manage")
+            let state_path = cfg.state_path().ok_or_else(|| {
+                anyhow::anyhow!("state_file (or cursor_file) is not set in the config; no cursors to manage")
             })?;
             // #442: check by trying to take the same lock `watch` holds, not by
             // whether the lock file exists. The OS releases the lock when its
             // owner dies, so a file left behind by a crash never blocks this.
             // Holding the lock for the edit also stops `watch` starting midway.
             let _state_lock = cursors_state_lock(cfg.state_path(), force)?;
-            let cursor_path = std::path::Path::new(cursor_file);
-            let mut cursors: std::collections::BTreeMap<String, String> = if cursor_path.exists() {
-                let raw = fs::read_to_string(cursor_path)
-                    .with_context(|| format!("failed to read cursor file '{}'", cursor_file))?;
-                if raw.trim().is_empty() {
-                    std::collections::BTreeMap::new()
-                } else {
-                    serde_json::from_str(&raw)
-                        .with_context(|| format!("failed to parse cursor file '{}'", cursor_file))?
-                }
-            } else {
-                std::collections::BTreeMap::new()
-            };
+            let mut state = txwatch_poller::load_state(&cfg);
             match action {
                 CursorsAction::Show => {
-                    if cursors.is_empty() {
-                        println!("No saved cursors in '{}'.", cursor_file);
+                    if state.cursors.is_empty() {
+                        println!("No saved cursors in '{}'.", state_path);
                     } else {
-                        println!("Saved cursors in '{}':", cursor_file);
+                        println!("Saved cursors in '{}':", state_path);
                         for contract in &cfg.contracts {
                             let key = txwatch_config::cursor_key(&contract.network, &contract.contract_id);
-                            let token = cursors.get(&key).map(String::as_str).unwrap_or("now (default)");
+                            let token = state.cursors.get(&key).map(String::as_str).unwrap_or("now (default)");
                             println!("  [{network}] {label}", network = contract.network.display_name(), label = contract.label);
                             println!("    key   : {}", key);
                             println!("    cursor: {}", token);
@@ -1066,11 +1054,11 @@ async fn main() -> Result<()> {
                         let configured_keys: std::collections::HashSet<String> = cfg.contracts.iter()
                             .map(|c| txwatch_config::cursor_key(&c.network, &c.contract_id))
                             .collect();
-                        let stale: Vec<_> = cursors.keys().filter(|k| !configured_keys.contains(*k)).collect();
+                        let stale: Vec<_> = state.cursors.keys().filter(|k| !configured_keys.contains(*k)).collect();
                         if !stale.is_empty() {
                             println!("  Stale entries (not in current config):");
                             for key in stale {
-                                println!("    {} = {}", key, cursors[key]);
+                                println!("    {} = {}", key, state.cursors[key]);
                             }
                         }
                     }
@@ -1115,14 +1103,8 @@ async fn main() -> Result<()> {
                     } else {
                         return Err(anyhow::anyhow!("--cursor or --ledger is required"));
                     };
-                    cursors.insert(key.clone(), new_cursor.clone());
-                    let serialized = serde_json::to_string_pretty(&cursors)?;
-                    let tmp = cursor_path.with_extension("tmp");
-                    fs::write(&tmp, serialized)
-                        .with_context(|| format!("failed to write '{}'", tmp.display()))?;
-                    fs::rename(&tmp, cursor_path)
-                        .with_context(|| format!("failed to replace '{}'", cursor_file))?;
-                    println!("Updated cursor for '
+                    state.cursors.insert(key.clone(), new_cursor.clone());
+                    txwatch_poller::save_state(&cfg, &state)?;
                     println!("Updated cursor for '{}' (key: {}) to: {}", contract_label, key, new_cursor);
                 }
                 CursorsAction::Reset { contract: contract_label } => {
@@ -1131,35 +1113,37 @@ async fn main() -> Result<()> {
                             .find(|c| c.label == *label)
                             .ok_or_else(|| anyhow::anyhow!("configured contract '{}' not found", label))?;
                         let key = txwatch_config::cursor_key(&contract.network, &contract.contract_id);
-                        cursors.remove(&key);
+                        state.cursors.remove(&key);
                         println!("Reset cursor for '{}' to 'now'.", label);
                     } else {
                         let configured_keys: std::collections::HashSet<String> = cfg.contracts.iter()
                             .map(|c| txwatch_config::cursor_key(&c.network, &c.contract_id))
                             .collect();
                         for key in &configured_keys {
-                            cursors.remove(key);
+                            state.cursors.remove(key);
                         }
                         println!("Reset all {} contract cursor(s) to 'now'.", configured_keys.len());
                     }
-                    let serialized = serde_json::to_string_pretty(&cursors)?;
-                    let tmp = cursor_path.with_extension("tmp");
-                    fs::write(&tmp, serialized)
-                        .with_context(|| format!("failed to write '{}'", tmp.display()))?;
-                    fs::rename(&tmp, cursor_path)
-                        .with_context(|| format!("failed to replace '{}'", cursor_file))?;
+                    txwatch_poller::save_state(&cfg, &state)?;
                 }
             }
         }
 
         Command::PruneCursors { dry_run } => {
             let cfg = load_config(&cli)?;
-            let Some(cursor_file) = &cfg.cursor_file else {
-                anyhow::bail!("no cursor_file configured in txwatch config");
+            let Some(state_path) = cfg.state_path() else {
+                anyhow::bail!("no state_file or cursor_file configured in txwatch config");
             };
-            let removed = prune_cursors(cursor_file, &cfg, dry_run)?;
+            // A dry run is read-only and can inspect state while watch runs.
+            // Mutating prune operations take the same state lock as cursors.
+            let _state_lock = if dry_run {
+                None
+            } else {
+                cursors_state_lock(Some(state_path), force)?
+            };
+            let removed = prune_cursors(state_path, &cfg, dry_run)?;
             if removed.is_empty() {
-                println!("No stale cursor entries found in '{}'.", cursor_file);
+                println!("No stale cursor entries found in '{}'.", state_path);
             } else {
                 let verb = if dry_run { "Would remove" } else { "Removed" };
                 println!(
@@ -1167,7 +1151,7 @@ async fn main() -> Result<()> {
                     verb,
                     removed.len(),
                     if removed.len() == 1 { "y" } else { "ies" },
-                    cursor_file
+                    state_path
                 );
                 for key in &removed {
                     println!("  - {}", key);
