@@ -1222,8 +1222,21 @@ impl AlertRule {
         match self {
             AlertRule::AnyTransaction => "AnyTransaction".into(),
             AlertRule::TransactionFailed => "TransactionFailed".into(),
-            AlertRule::LargeTransfer { threshold_xlm, .. } => {
-                format!("LargeTransfer(>={}XLM)", threshold_xlm)
+            AlertRule::LargeTransfer {
+                threshold_xlm,
+                direction,
+                ..
+            } => {
+                // Issue #563: include the direction when it is not the default
+                // "any" so the reader can tell inflows from outflows in logs,
+                // webhook payloads and `txwatch validate` output. The `any`
+                // label stays exactly as before to keep existing alert IDs
+                // (derived from the label) stable.
+                if direction == "any" {
+                    format!("LargeTransfer(>={}XLM)", threshold_xlm)
+                } else {
+                    format!("LargeTransfer(>={}XLM, {})", threshold_xlm, direction)
+                }
             }
             AlertRule::FunctionCalled {
                 function_name,
@@ -2524,6 +2537,7 @@ pub const MAX_CONTRACTS_CEILING: usize = 10_000;
 pub const DEFAULT_MAX_PAGES_PER_CYCLE: usize = 10;
 
 /// Upper bound for the `max_pages_per_cycle` override.
+pub const MAX_PAGES_PER_CYCLE_CEILING: usize = 1_000;
 pub const MAX_PAGES_PER_CYCLE_CEILING: usize = 1_000;
 
 /// Key under which a contract's poll cursor is stored, in memory and in
