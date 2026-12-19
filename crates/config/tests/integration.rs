@@ -627,6 +627,126 @@ horizon_base_url = "https://horizon.example.com"
         err.to_string().to_lowercase().contains("testnet"),
         "expected shadowing error, got: {}",
         err
+#[test]
+fn named_destination_parses_and_is_referenced_by_contract() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+secret = "top-secret"
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+destination = "slack_ops"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#;
+    let path = write_temp_config("named-destination-contract", toml);
+    let cfg = AppConfig::from_file(&path).expect("named destination should parse and validate");
+
+    assert!(
+        cfg.destinations.contains_key("slack_ops"),
+        "top-level destination table should be parsed"
+    );
+    assert_eq!(cfg.contracts[0].destination.as_deref(), Some("slack_ops"));
+}
+
+#[test]
+fn named_destination_is_referenced_by_rule() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+destination = "slack_ops"
+"#;
+    let path = write_temp_config("named-destination-rule", toml);
+    let cfg = AppConfig::from_file(&path).expect("rule destination reference should validate");
+
+    assert_eq!(
+        cfg.contracts[0].rules[0].destination.as_deref(),
+        Some("slack_ops")
+fn top_level_rule_invalid_webhook_url_is_rejected_with_rule_index() {
+    let toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "AnyTransaction"
+webhook_url = "not a url"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("rule-bad-webhook-url", &toml);
+    let err = AppConfig::from_file(&path).expect_err("invalid rule webhook_url should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("rules[0]") || msg.contains("rule 0") || msg.contains("index 0"),
+        "expected the rule index in the error, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn top_level_rule_valid_webhook_url_is_accepted() {
+    let toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "AnyTransaction"
+webhook_url = "https://example.com/hook"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("rule-good-webhook-url", &toml);
+    AppConfig::from_file(&path).expect("valid rule webhook_url should be accepted");
+}
+
+#[test]
+fn group_readable_mtls_key_warns_but_does_not_fail_validation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "txwatch-config-it-{}-mtls-0640",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let key_path = dir.join("client.key");
+    std::fs::write(&key_path, "dummy-key-material").expect("write key");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640))
+        .expect("set key permissions");
+
+    let toml = format!(
+        r#"{header}
+[mtls]
+enabled = true
+client_cert_path = "{cert}"
+client_key_path = "{key}"
+"#,
+        header = CONTRACT_HEADER,
+        cert = dir.join("client.crt").display(),
+        key = key_path.display(),
+    );
+    let path = write_temp_config("mtls-0640", &toml);
+
+    let cfg = AppConfig::from_file(&path)
+        .expect("group-readable mTLS key should not fail validation by default");
+    let warnings = cfg
+        .validate_with_warnings()
+        .expect("validation should succeed with warnings");
+    assert!(
+        warnings.iter().any(|w| w.to_lowercase().contains("permission")),
+        "expected a permission warning, got: {:?}",
+        warnings
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -736,6 +856,147 @@ fn secret_file_is_reread_on_reload() {
             r#"
 poll_interval_seconds = 10
 
+fn group_readable_mtls_key_fails_in_strict_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "txwatch-config-it-{}-mtls-0640-strict",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let key_path = dir.join("client.key");
+    std::fs::write(&key_path, "dummy-key-material").expect("write key");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o640))
+        .expect("set key permissions");
+
+    let toml = format!(
+        r#"{header}
+[mtls]
+enabled = true
+client_cert_path = "{cert}"
+client_key_path = "{key}"
+"#,
+        header = CONTRACT_HEADER,
+        cert = dir.join("client.crt").display(),
+        key = key_path.display(),
+    );
+    let path = write_temp_config("mtls-0640-strict", &toml);
+
+    let cfg = AppConfig::from_file(&path).expect("config should parse");
+    cfg.validate_strict()
+        .expect_err("strict mode should reject a group-readable mTLS key");
+
+    let _ = std::fs::remove_dir_all(&dir);
+fn shorthand_template_format_is_supported_or_points_to_webhooks() {
+    let toml = format!(
+        r#"{header}
+webhook_url = "https://example.com/hook"
+webhook_format = "template"
+webhook_template = "{{{{ contract }}}}"
+[[contracts.rules]]
+type = "AnyTransaction"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("shorthand-template", &toml);
+    match AppConfig::from_file(&path) {
+        Ok(cfg) => {
+            // If the shorthand accepts template fields, they must be carried through.
+            assert_eq!(cfg.contracts.len(), 1);
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(
+                msg.contains("[[contracts.webhooks]]"),
+                "template format rejection for the shorthand must point users to \
+                 [[contracts.webhooks]], got: {}",
+                msg
+            );
+        }
+    }
+}
+
+#[test]
+fn destination_options_work_for_shorthand_and_full_webhooks() {
+    // Shared table covering both the shorthand destination and the full
+    // [[contracts.webhooks]] form for every destination option.
+    let cases: &[(&str, &str)] = &[
+        (
+            "shorthand",
+            r#"
+webhook_url = "https://example.com/hook"
+min_severity = "high"
+rule_types = ["large_transfer"]
+content_type = "application/json"
+"#,
+        ),
+        (
+            "full",
+            r#"
+[[contracts.webhooks]]
+url = "https://example.com/hook"
+min_severity = "high"
+rule_types = ["large_transfer"]
+content_type = "application/json"
+"#,
+        ),
+    ];
+
+    for (name, destination) in cases {
+        let toml = format!(
+            r#"{header}{destination}
+[[contracts.rules]]
+type = "large_transfer"
+threshold_xlm = 100.0
+severity = "high"
+"#,
+            header = CONTRACT_HEADER,
+            destination = destination
+        );
+        let path = write_temp_config(&format!("dest-options-{}", name), &toml);
+        AppConfig::from_file(&path)
+            .unwrap_or_else(|e| panic!("{} destination options should validate: {}", name, e));
+fn event_emitted_accepts_three_topics_and_rejects_four() {
+    let ok_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "event_emitted"
+topic = ["transfer"]
+topics = ["a", "b", "c"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let ok_path = write_temp_config("event-emitted-three-topics", &ok_toml);
+    AppConfig::from_file(&ok_path).expect("three topics entries should be accepted");
+
+    let bad_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "event_emitted"
+topic = ["transfer"]
+topics = ["a", "b", "c", "d"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let bad_path = write_temp_config("event-emitted-four-topics", &bad_toml);
+    let err = AppConfig::from_file(&bad_path).expect_err("four topics entries should be rejected");
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("topic") && (msg.contains("four") || msg.contains("4")),
+        "expected error mentioning the four-topic Soroban limit, got: {}",
+        err
+    );
+}
+
+#[test]
+fn rule_level_override_merges_with_named_destination() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.slack_ops]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+secret = "shared-secret"
+
 [[contracts]]
 name = "token"
 network = "testnet"
@@ -768,6 +1029,29 @@ fn secret_file_errors_do_not_leak_contents() {
         &cfg_path,
         format!(
             r#"
+destination = "slack_ops"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+destination = "slack_ops"
+webhook_url = "https://hooks.slack.com/services/T000/B000/OVERRIDE"
+"#;
+    let path = write_temp_config("named-destination-override", toml);
+    let cfg = AppConfig::from_file(&path).expect("override should merge and validate");
+
+    let resolved = cfg
+        .resolve_destination(&cfg.contracts[0].rules[0])
+        .expect("rule destination should resolve");
+    assert_eq!(
+        resolved.webhook_url,
+        "https://hooks.slack.com/services/T000/B000/OVERRIDE"
+    );
+    assert_eq!(resolved.secret.as_deref(), Some("shared-secret"));
+}
+
+#[test]
+fn unknown_destination_name_is_reported() {
+    let toml = r#"
 poll_interval_seconds = 10
 
 [[contracts]]
@@ -899,4 +1183,203 @@ contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+destination = "does_not_exist"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#;
+    let path = write_temp_config("unknown-destination", toml);
+    let err = AppConfig::from_file(&path).expect_err("unknown destination should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("does_not_exist"),
+        "error should name the unknown destination, got: {}",
+        msg
+fn source_account_rejects_legacy_and_current_field_combinations() {
+    let cases = [
+        ("accounts-allow", "allow", "allow"),
+        ("accounts-deny", "deny", "deny"),
+        ("accounts-alert-unless", "alert_unless", "alert_unless"),
+    ];
+
+    for (name, field, _) in cases {
+        let toml = format!(
+            r#"{header}
+[[contracts.rules]]
+type = "source_account"
+accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+{field} = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#,
+            header = CONTRACT_HEADER,
+            field = field
+        );
+        let path = write_temp_config(name, &toml);
+        let err = AppConfig::from_file(&path)
+            .expect_err("combining accounts with a legacy field should be rejected");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("accounts") && msg.contains(field),
+            "expected error naming both `accounts` and `{}`, got: {}",
+            field,
+            msg
+        );
+    }
+}
+
+#[test]
+fn misspelled_rule_types_entry_suggests_closest_valid_name() {
+    let toml = format!(
+        r#"{header}
+[[contracts.webhooks]]
+url = "https://example.com/hook"
+rule_types = ["LargeTransfr"]
+[[contracts.rules]]
+type = "large_transfer"
+threshold_xlm = 100.0
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("rule-types-typo", &toml);
+    let err = AppConfig::from_file(&path)
+        .expect_err("misspelled rule_types entry should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("LargeTransfr"),
+        "error should name the offending entry, got: {}",
+        msg
+    );
+    assert!(
+        msg.contains("large_transfer"),
+        "error should suggest the closest valid rule type, got: {}",
+        msg
+fn deny_rule_is_equivalent_to_mode_in() {
+    let deny_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "source_account"
+deny = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let deny_path = write_temp_config("deny-equivalence", &deny_toml);
+    let deny_cfg = AppConfig::from_file(&deny_path).expect("deny rule should parse");
+
+    let in_toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "source_account"
+mode = "in"
+accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#,
+        header = CONTRACT_HEADER
+    );
+    let in_path = write_temp_config("mode-in-equivalence", &in_toml);
+    let in_cfg = AppConfig::from_file(&in_path).expect("mode = in rule should parse");
+
+    let deny_rule = &deny_cfg.contracts[0].rules[0];
+    let in_rule = &in_cfg.contracts[0].rules[0];
+
+    let listed = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let unlisted = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+
+    assert_eq!(
+        deny_rule.matches_source_account(listed),
+        in_rule.matches_source_account(listed),
+        "listed caller should evaluate identically"
+    );
+    assert_eq!(
+        deny_rule.matches_source_account(unlisted),
+        in_rule.matches_source_account(unlisted),
+        "unlisted caller should evaluate identically"
+    );
+}
+
+#[test]
+fn warns_when_no_destination_can_deliver_a_rule() {
+    let toml = format!(
+        r#"{header}
+[[contracts.webhooks]]
+url = "https://example.com/hook"
+min_severity = "critical"
+[[contracts.rules]]
+type = "AnyTransaction"
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("undeliverable-rule", &toml);
+    let cfg = AppConfig::from_file(&path)
+        .expect("config with an undeliverable rule should still validate");
+
+    let warnings = cfg.validation_warnings();
+    assert!(
+        warnings.iter().any(|w| {
+            let lower = w.to_lowercase();
+            lower.contains("min_severity") || lower.contains("severity")
+        }),
+        "expected a warning about the severity filter excluding the rule, got: {:?}",
+fn no_activity_warns_when_shorter_than_two_poll_intervals() {
+    let toml = format!(
+        r#"{header}
+[[contracts.rules]]
+type = "no_activity"
+minutes = 1
+"#,
+        header = CONTRACT_HEADER
+    );
+    let path = write_temp_config("no-activity-short", &toml);
+    let cfg = AppConfig::from_file(&path).expect("no_activity rule should parse");
+    let warnings = cfg.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("no_activity") || w.to_lowercase().contains("poll")),
+        "expected a warning about the poll interval, got: {:?}",
+        warnings
+    );
+}
+
+#[test]
+fn unused_destination_name_is_reported() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[destinations.orphan]
+webhook_url = "https://hooks.slack.com/services/T000/B000/XXXX"
+
+fn no_activity_warns_with_per_contract_poll_override() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+name = "token"
+network = "testnet"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+"#;
+    let path = write_temp_config("unused-destination", toml);
+    let err = AppConfig::from_file(&path).expect_err("unused destination should be reported");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("orphan"),
+        "error should name the unused destination, got: {}",
+        msg
+poll_interval_seconds = 3600
+
+[[contracts.rules]]
+type = "no_activity"
+minutes = 1
+"#;
+    let path = write_temp_config("no-activity-override", toml);
+    let cfg = AppConfig::from_file(&path).expect("no_activity rule should parse");
+    let warnings = cfg.warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("no_activity") || w.to_lowercase().contains("poll")),
+        "expected a warning accounting for the per-contract poll override, got: {:?}",
+        warnings
+    );
 }
