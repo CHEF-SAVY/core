@@ -952,6 +952,17 @@ fn validate_warns_but_succeeds_for_group_readable_mtls_key() {
 
     let config = format!(
         r#"
+/// #598: a rule with no severity can never be delivered to a destination whose
+/// `min_severity` filter excludes it. `validate --format json` must report the
+/// finding, naming both the rule and the excluding filter.
+#[test]
+fn validate_json_reports_undeliverable_rule_warnings() {
+    const UNDELIVERABLE_CONFIG: &str = r#"
+/// #600: `accounts` combined with the legacy `deny` field must be rejected and
+/// the error must name both conflicting fields.
+#[test]
+fn validate_rejects_source_account_accounts_with_deny() {
+    const CONFLICT_CONFIG: &str = r#"
 poll_interval_seconds = 10
 
 [[contracts]]
@@ -1007,6 +1018,129 @@ fn validate_strict_key_permissions_rejects_group_readable_mtls_key() {
         r#"
 poll_interval_seconds = 10
 
+  [[contracts.webhooks]]
+  url          = "https://hooks.example.com/critical"
+  format       = "txwatch"
+  min_severity = "critical"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_undeliverable_json_test.toml");
+    fs::write(&path, UNDELIVERABLE_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "validate",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("failed to run txwatch");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("stdout must be a JSON object");
+
+    let warnings = json["warnings"]
+        .as_array()
+        .expect("expected warnings array in JSON output");
+    assert!(
+        !warnings.is_empty(),
+        "expected an undeliverable-rule warning:\n{}",
+        stdout
+    );
+    let warning = warnings
+        .iter()
+        .find(|w| {
+            let text = w.to_string();
+            text.contains("AnyTransaction") && text.contains("min_severity")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "expected a warning naming the rule and the excluding filter:\n{}",
+                stdout
+            )
+        });
+    let text = warning.to_string();
+    assert!(
+        text.contains("critical"),
+        "warning must name the excluding filter value:\n{}",
+        stdout
+    );
+}
+
+/// #595: the shorthand destination must not accept `webhook_format = "template"`
+/// without a template, and must point users at `[[contracts.webhooks]]`.
+#[test]
+fn validate_shorthand_template_format_is_rejected_with_pointer() {
+    const TEMPLATE_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label          = "Test Contract"
+contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network        = "testnet"
+webhook_url    = "https://hooks.example.com/test"
+webhook_format = "template"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_shorthand_template_test.toml");
+    fs::write(&path, TEMPLATE_CONFIG).unwrap();
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type     = "SourceAccount"
+  accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+  deny     = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_source_account_conflict_test.toml");
+    fs::write(&path, CONFLICT_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for shorthand template format without template"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[[contracts.webhooks]]"),
+        "expected pointer to [[contracts.webhooks]] in:\n{}",
+        "expected exit code 1 for conflicting SourceAccount fields"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("accounts") && stderr.contains("deny"),
+        "expected error naming both conflicting fields in:\n{}",
+        stderr
+    );
+}
+
+/// #597: a misspelled `rule_types` entry must be rejected with a suggestion of
+/// the closest valid rule type name.
+#[test]
+fn validate_rejects_misspelled_rule_types_with_suggestion() {
+    const MISSPELLED_CONFIG: &str = r#"
+poll_interval_seconds = 10
+/// #602: a `NoActivity` threshold shorter than two effective poll intervals
+/// must produce a warning, while the config still validates successfully.
+#[test]
+fn validate_warns_when_no_activity_threshold_shorter_than_poll_interval() {
+    const SHORT_THRESHOLD_CONFIG: &str = r#"
+poll_interval_seconds = 3600
+
 [[contracts]]
 label       = "Test Contract"
 contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
@@ -1035,5 +1169,61 @@ mtls_key    = "{}"
     assert!(
         !output.status.success(),
         "strict key permission mode must reject a group-readable mTLS key"
+
+  [[contracts.webhooks]]
+  url       = "https://hooks.example.com/test"
+  format    = "txwatch"
+  rule_types = ["LargeTransfr"]
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_misspelled_rule_types_test.toml");
+    fs::write(&path, MISSPELLED_CONFIG).unwrap();
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type    = "NoActivity"
+  minutes = 1
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_no_activity_warning_test.toml");
+    fs::write(&path, SHORT_THRESHOLD_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for misspelled rule_types entry"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("LargeTransfr"),
+        "expected the misspelled entry in:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("LargeTransfer"),
+        "expected a suggestion of the closest valid rule type in:\n{}",
+        stderr
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for an otherwise valid config:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("NoActivity") && combined.contains("poll_interval_seconds"),
+        "expected a NoActivity poll-interval warning in:\n{}",
+        combined
     );
 }

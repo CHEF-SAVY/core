@@ -1224,3 +1224,4 @@ async fn check_webhooks_strict_key_permissions_fails_on_0640() {
         "must not print file contents: {combined}"
     );
 }
+        combined

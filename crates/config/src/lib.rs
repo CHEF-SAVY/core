@@ -22,6 +22,10 @@ const MAX_COOLDOWN_SECONDS: u64 = 7 * 24 * 3600;
 /// Wildcard accepted in `EventEmitted.topics` to match any value at that position.
 pub const EVENT_TOPIC_WILDCARD: &str = "*";
 
+/// Soroban events carry at most four topics in total. `EventEmitted.topic`
+/// occupies the first one, so at most three extra `topics` entries are allowed.
+pub const MAX_EVENT_EXTRA_TOPICS: usize = 3;
+
 /// Soroban function names are symbols: at most 32 characters from `[a-zA-Z0-9_]`.
 const MAX_SOROBAN_SYMBOL_LEN: usize = 32;
 
@@ -4706,6 +4710,30 @@ mod tests {
     }
 
     #[test]
+    fn event_emitted_accepts_three_extra_topics() {
+        let mut c = valid_contract();
+        c.rules = vec![event_rule("transfer", &["*", "GABC", "GABC"])];
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn event_emitted_rejects_more_than_three_extra_topics() {
+        let mut c = valid_contract();
+        c.rules = vec![event_rule("transfer", &["*", "GABC", "GABC", "GABC"])];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("at most 3"),
+            "error should state the limit, got: {}",
+            err
+        );
+        assert!(
+            err.contains("four topics"),
+            "error should explain Soroban's four-topic limit, got: {}",
+            err
+        );
+    }
+
+    #[test]
     fn event_emitted_on_mainnet_requires_rpc_url() {
         let mut c = valid_contract();
         c.network = Network::Mainnet;
@@ -4931,6 +4959,233 @@ mod tests {
         );
     }
 
+    // ── #595: template format on the shorthand destination ───────────────────
+
+    #[test]
+    fn shorthand_template_format_requires_a_template() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_format = "template"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_template or webhook_template_file is required"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("[[contracts.webhooks]]"), "got: {}", err);
+    }
+
+    #[test]
+    fn shorthand_template_format_accepts_inline_template() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_format = "template"
+            webhook_template = "{\"text\": {{ label }}}"
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].format, WebhookFormat::Template);
+        assert_eq!(d[0].template.as_deref(), Some("{\"text\": {{ label }}}"));
+    }
+
+    #[test]
+    fn shorthand_template_format_accepts_template_file() {
+        let dir = fresh_dir("shorthand_template_file");
+        let template = dir.join("body.j2");
+        fs::write(&template, "{{ label }}").unwrap();
+        let root = dir.join("txwatch.toml");
+        fs::write(
+            &root,
+            format!(
+                r#"
+                [[contracts]]
+                label = "x"
+                contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+                network = "testnet"
+                webhook_url = "https://example.com/hook"
+                webhook_format = "template"
+                webhook_template_file = "body.j2"
+                [[contracts.rules]]
+                type = "AnyTransaction"
+                "#
+            ),
+        )
+        .unwrap();
+        let cfg = AppConfig::from_file(&root).unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d[0].format, WebhookFormat::Template);
+        assert_eq!(d[0].template.as_deref(), Some("{{ label }}"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shorthand_template_fields_without_template_format_are_rejected() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_template = "{{ label }}"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_template set without webhook_format = \"template\""),
+            "got: {}",
+            err
+        );
+    }
+
+    // ── #596: shorthand destination options ──────────────────────────────────
+
+    #[test]
+    fn shorthand_accepts_destination_filters_and_mtls_fields() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_min_severity = "critical"
+            webhook_rule_types = ["LargeTransfer"]
+            webhook_content_type = "application/json"
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert!(d[0].accepts(Some(&Severity::Critical), "LargeTransfer"));
+        assert!(!d[0].accepts(Some(&Severity::Warning), "LargeTransfer"));
+        assert!(!d[0].accepts(Some(&Severity::Critical), "AnyTransaction"));
+        assert_eq!(d[0].content_type.as_deref(), Some("application/json"));
+    }
+
+    #[test]
+    fn shorthand_accepts_inline_table_url_with_all_destination_fields() {
+        let cfg = parse_contract(
+            r#"
+            webhook_url = { url = "https://example.com/hook", format = "slack", min_severity = "warning" }
+            "#,
+        )
+        .unwrap();
+        let d = cfg.contracts[0].destinations();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].url, "https://example.com/hook");
+        assert_eq!(d[0].format, WebhookFormat::Slack);
+        assert!(d[0].accepts(Some(&Severity::Warning), "AnyTransaction"));
+        assert!(!d[0].accepts(Some(&Severity::Info), "AnyTransaction"));
+    }
+
+    #[test]
+    fn shorthand_mtls_requires_cert_and_key_together() {
+        let err = parse_err(
+            r#"
+            webhook_url = "http://example.com/hook"
+            webhook_client_cert = "/certs/client.pem"
+            "#,
+        );
+        assert!(
+            err.contains("webhook_client_cert and webhook_client_key must be set together"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("must use https"), "got: {}", err);
+    }
+
+    // ── #597: rule_types validation ──────────────────────────────────────────
+
+    #[test]
+    fn misspelled_rule_type_is_rejected_with_a_suggestion() {
+        let err = parse_err(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            rule_types = ["LargeTransfr"]
+            "#,
+        );
+        assert!(
+            err.contains("webhooks[0].rule_types[0] 'LargeTransfr' is not a known rule type"),
+            "got: {}",
+            err
+        );
+        assert!(err.contains("LargeTransfer"), "got: {}", err);
+    }
+
+    #[test]
+    fn shorthand_misspelled_rule_type_is_rejected_with_a_suggestion() {
+        let err = parse_err(
+            r#"
+            webhook_url = "https://example.com/hook"
+            webhook_rule_types = ["AnyTransacton"]
+            "#,
+        );
+        assert!(err.contains("AnyTransaction"), "got: {}", err);
+    }
+
+    #[test]
+    fn every_rule_type_name_is_accepted_by_rule_types() {
+        for (pascal, _, _) in RULE_SPELLINGS {
+            let cfg = parse_contract(&format!(
+                r#"
+                [[contracts.webhooks]]
+                url = "https://example.com/hook"
+                rule_types = ["{}"]
+                "#,
+                pascal
+            ))
+            .unwrap_or_else(|e| panic!("rule type {} should be accepted: {:#}", pascal, e));
+            assert_eq!(cfg.contracts[0].destinations().len(), 1);
+        }
+    }
+
+    // ── #598: rules that no destination will ever deliver ────────────────────
+
+    #[test]
+    fn warns_when_no_destination_can_deliver_a_rule() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            "#,
+        )
+        .unwrap();
+        let warnings = cfg.contracts[0].undeliverable_rule_warnings();
+        assert_eq!(warnings.len(), 1, "got: {:?}", warnings);
+        assert!(warnings[0].contains("AnyTransaction"), "got: {:?}", warnings);
+        assert!(warnings[0].contains("min_severity"), "got: {:?}", warnings);
+    }
+
+    #[test]
+    fn no_warning_when_a_destination_accepts_the_rule() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            [[contracts.webhooks]]
+            url = "https://example.com/all"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.contracts[0].undeliverable_rule_warnings().is_empty());
+    }
+
+    #[test]
+    fn no_warning_when_the_rule_sets_a_sufficient_severity() {
+        let cfg = parse_contract(
+            r#"
+            [[contracts.webhooks]]
+            url = "https://example.com/hook"
+            min_severity = "critical"
+            [[contracts.rules]]
+            type = "TransactionFailed"
+            severity = "critical"
+            "#,
+        )
+        .unwrap();
+        assert!(cfg.contracts[0].undeliverable_rule_warnings().is_empty());
+    }
+
     // ── Contract limit ───────────────────────────────────────────────────────
 
     /// `n` contracts with unique labels.
@@ -5110,6 +5365,56 @@ mod tests {
             "got: {}",
             err
         );
+    }
+
+    #[test]
+    fn source_account_accounts_conflicts_with_legacy_fields() {
+        let addr = "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA".to_string();
+        for (legacy, build) in [
+            (
+                "allow",
+                (|a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![],
+                    allow: vec![a],
+                    deny: vec![],
+                }) as fn(String) -> AlertRule,
+            ),
+            (
+                "deny",
+                |a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![],
+                    allow: vec![],
+                    deny: vec![a],
+                },
+            ),
+            (
+                "alert_unless",
+                |a: String| AlertRule::SourceAccount {
+                    mode: SourceAccountMode::In,
+                    field: SourceAccountField::Source,
+                    accounts: vec![a.clone()],
+                    alert_unless: vec![a],
+                    allow: vec![],
+                    deny: vec![],
+                },
+            ),
+        ] {
+            let mut c = valid_contract();
+            c.rules = vec![rule(build(addr.clone()))];
+            let err = c.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("accounts") && err.contains(legacy),
+                "error should name both 'accounts' and '{}', got: {}",
+                legacy,
+                err
+            );
+        }
     }
 
     #[test]
@@ -6037,6 +6342,34 @@ mod tests {
         let mut c = valid_contract();
         c.rules = vec![rule(AlertRule::NoActivity { minutes: 15 })];
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn warns_when_no_activity_is_shorter_than_two_poll_intervals() {
+        let mut c = valid_contract();
+        c.poll_interval_seconds = Some(3600);
+        c.rules = vec![rule(AlertRule::NoActivity { minutes: 1 })];
+        let warnings = c.validate().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("NoActivity") && w.contains("poll interval")),
+            "expected a NoActivity poll-interval warning, got: {:?}",
+            warnings
+        );
+    }
+
+    #[test]
+    fn no_activity_warning_uses_per_contract_poll_interval() {
+        let mut c = valid_contract();
+        c.poll_interval_seconds = Some(5);
+        c.rules = vec![rule(AlertRule::NoActivity { minutes: 1 })];
+        // 60s >= 2 * 5s: no warning.
+        assert!(c.validate().unwrap().is_empty());
+
+        c.poll_interval_seconds = Some(60);
+        // 60s < 2 * 60s: warning.
+        assert!(!c.validate().unwrap().is_empty());
     }
 
     #[test]

@@ -160,20 +160,39 @@ Each entry defines one watched Soroban contract. At least one entry is required.
 | `webhook_url`    | string          | see below | `http://` or `https://` URL with a host that receives alerts. Shorthand for one destination, described by the `webhook_*` fields below. Required unless `webhooks` has at least one entry. Supports [environment interpolation](#environment-variable-interpolation). |
 | `poll_interval_seconds` | u64      | no       | Polls this contract at its own interval instead of the top-level `poll_interval_seconds`. Same bounds (5–3600). Contracts are scheduled independently; `txwatch validate` prints each contract's effective interval. |
 | `webhook_secret` | string          | no       | When set, every webhook POST carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` **and** the raw secret in `X-TxWatch-Secret`. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`); an unset variable is a startup error. |
-| `webhook_format` | string          | no       | Body shape for `webhook_url`: `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). |
+| `webhook_format` | string          | no       | Body shape for `webhook_url`: `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). `webhook_format = "template"` requires `webhook_template` or `webhook_template_file`. |
 | `webhook_headers` | table          | no       | Extra HTTP headers for `webhook_url`, e.g. `{ "Authorization" = "Bearer ${TOKEN}" }`. See [Custom headers](#custom-headers). |
 | `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. |
-| `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file`, `content_type` (only with `format = "template"`) and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
-| `webhook_url`    | string          | yes      | `http://` or `https://` URL with a host that receives the alert JSON. Supports [environment interpolation](#environment-variable-interpolation). |
-| `poll_interval_seconds` | u64      | no       | Polls this contract at its own interval instead of the top-level `poll_interval_seconds`. Same bounds (5–3600). Contracts are scheduled independently; `txwatch validate` prints each contract's effective interval. |
 | `webhook_template` | string       | no       | Inline body template used when `webhook_format = "template"`. Mutually exclusive with `webhook_template_file`. See [Body templates](#body-templates). |
-| `webhook_template_file` | string  | no       | Path to a body template file read at config load, used when `webhook_format = "template"`. Mutually exclusive with `webhook_template`. |
-| `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file` and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
+| `webhook_template_file` | string  | no       | Path to a body template file read at config load, used when `webhook_format = "template"`. Mutually exclusive with `webhook_template`. Supports interpolation. |
+| `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file`, `content_type` (only with `format = "template"`) and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
 | `soroban_rpc_url` | string         | no       | Soroban RPC endpoint used to fetch contract events for `EventEmitted` rules. Defaults to `https://soroban-testnet.stellar.org` (testnet), `https://rpc-futurenet.stellar.org` (futurenet) or the custom network's `rpc_url`. Mainnet has no default, so a mainnet contract with an `EventEmitted` rule must set it. |
 | `batch_alerts`   | bool            | no       | Default `false`. When `true`, all alerts from one poll cycle are sent as a single `{"alerts": [...]}` POST (at most 50 per request, larger bursts are split). Useful for digest receivers and rate-limited targets such as Slack. See [Batched payload](#batched-payload). |
 
 Unknown keys inside a `[[contracts]]` entry (or a `[[contracts.webhooks]]` entry) are rejected. The
 `webhook_*` fields other than `webhook_url` may only be set together with `webhook_url`.
+
+The `webhook_url` shorthand covers the common options only: `webhook_secret`, `webhook_format`,
+`webhook_headers`, `webhook_routing_key`, `webhook_template` and `webhook_template_file`. The
+per-destination filters (`min_severity`, `rule_types`), `content_type` and the mTLS fields
+(`client_cert`, `client_key`, `ca_cert`) exist only on `[[contracts.webhooks]]`. To use any of them,
+move the destination into a `[[contracts.webhooks]]` entry and drop `webhook_url` (and the other
+`webhook_*` fields) from the contract:
+
+```toml
+[[contracts]]
+label       = "Treasury"
+contract_id = "CAAA..."
+network     = "mainnet"
+
+  [[contracts.webhooks]]
+  url          = "https://internal.example.com/txwatch"
+  min_severity = "critical"
+  rule_types   = ["LargeTransfer", "AdminFunctionCalled"]
+```
+
+Setting a shorthand-only field on a `[[contracts.webhooks]]` entry (or a destination-only field on the
+contract) is rejected with an error that points at the other form.
 
 ### Multiple destinations
 
@@ -229,7 +248,7 @@ PagerDuty only for critical alerts while Slack gets everything:
 | `client_key`   | string (path)    | no       | PEM private key for mutual TLS. Must be set together with `client_cert`. Supports interpolation. |
 | `ca_cert`      | string (path)    | no       | PEM CA bundle used to verify the destination's certificate (private CA). Requires `client_cert`/`client_key`; the URL must be `https`. Supports interpolation. |
 | `min_severity` | string           | no       | `info`, `warning` or `critical`. Only alerts at or above this severity are delivered; alerts whose rule has no `severity` are skipped. |
-| `rule_types`   | array of strings | no       | Only alerts from these rule types (e.g. `["LargeTransfer", "AdminFunctionCalled"]`) are delivered. Empty or omitted delivers every rule type. |
+| `rule_types`   | array of strings | no       | Only alerts from these rule types (e.g. `["LargeTransfer", "AdminFunctionCalled"]`) are delivered. Empty or omitted delivers every rule type. Each entry must be a known rule type (`AnyTransaction`, `TransactionFailed`, `LargeTransfer`, `FunctionCalled`, `AdminFunctionCalled`, `HighFee`, `SourceAccount`, `All`, `Any`, `Not`, `Rate`, `Memo`, `EventEmitted`, `ContractUpgraded`, `NoActivity`); an unknown name is a validation error that suggests the closest valid one (e.g. `LargeTransfr` → `LargeTransfer`). |
 
 ```toml
   [[contracts.webhooks]]
@@ -240,6 +259,16 @@ PagerDuty only for critical alerts while Slack gets everything:
 ```
 
 `txwatch validate` shows each destination's filters.
+
+#### Undeliverable rules
+
+Alerts whose rule sets no `severity` are skipped by any destination with `min_severity`. During
+validation, each enabled rule is checked against each destination: when a rule can never be delivered
+by any destination — for example a contract whose only destination has `min_severity = "critical"`
+while its rules set no `severity` — a warning names the rule and the filter that excludes it. Warnings
+do not fail validation, but they are included in `txwatch validate --format json` so CI can surface
+them. Set a `severity` on the rule, lower the destination's `min_severity`, or add a destination that
+accepts the rule's severity.
 
 #### Mutual TLS
 
@@ -355,7 +384,9 @@ The exact bodies are pinned by snapshot tests in `crates/notifier/src/format.rs`
 
 `format = "template"` covers receivers without a built-in format (Opsgenie, Telegram, Mattermost,
 internal APIs). Set exactly one of `template` (inline) or `template_file` (a path read at config
-load). Templates are checked for syntax errors when the config is loaded, and are also rendered
+load). With the `webhook_url` shorthand, use `webhook_format = "template"` together with
+`webhook_template` or `webhook_template_file`; `content_type` is only available on
+`[[contracts.webhooks]]`. Templates are checked for syntax errors when the config is loaded, and are also rendered
 against a synthetic payload for every rule type, so a template that references a field which is
 absent for some alerts (e.g. `source_account` on a `NoActivity` alert) is reported at load time
 rather than failing at delivery.
@@ -629,9 +660,11 @@ Fires based on the transaction source account (the G-address that signed and sub
 | `accounts`     | [G-address]  | no       | Accounts the transaction source is matched against. |
 | `alert_unless` | [G-address]  | no       | Allowlist shorthand: sets `accounts` and `mode = "not_in"` in one field. |
 | `allow`        | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "in"` with `accounts`. |
-| `deny`         | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "not_in"` with `accounts`. |
+| `deny`         | [G-address]  | no       | *(Deprecated)* Legacy list; equivalent to `mode = "in"` with `accounts`. |
 
 At least one address must be provided in `accounts` (or the deprecated `allow`/`deny`). Each entry must be a valid 56-character Stellar G-address. When a transaction has no source account the rule never fires, so `mode = "not_in"` is safe for alerting on unknown callers.
+
+The legacy fields cannot be combined with the current ones: setting `accounts` together with any of `allow`, `deny` or `alert_unless` is rejected, and the error names the conflicting fields. Previously such a combination silently ignored the legacy list.
 
 ```toml
 # Alert when called by anyone except the known admin (allowlist use case)
@@ -646,7 +679,7 @@ type         = "SourceAccount"
 alert_unless = ["GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWNA"]
 ```
 
-> **Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both historically fired on list *membership*, which surprised users who expected `deny` to mean "alert unless listed". Use `mode = "in"` for a membership match and `mode = "not_in"` (or `alert_unless`) for an allowlist. The legacy fields continue to work.
+> **Migration Note:** The legacy `allow` and `deny` fields are deprecated. Both historically fired on list *membership*, which surprised users who expected `deny` to mean "alert unless listed". Replace `allow` with `mode = "in"` and `deny` with `mode = "in"` as well (both fire when the caller is in the list); use `mode = "not_in"` (or `alert_unless`) for an allowlist. The legacy fields continue to work, and a deprecation warning logs the exact replacement.
 
 The `source_account` field is included in the alert payload whenever a source account is present.
 
@@ -766,7 +799,9 @@ retention window (about 7 days on public endpoints) cannot be fetched, so this r
 | `bytes:deadbeef` | The bytes `de ad be ef` (hex) |
 
 `topics` optionally constrains the following topics positionally, using the same patterns; `"*"` matches any
-value. A bare word is a symbol, so a string topic must be written `string:…`.
+value. A bare word is a symbol, so a string topic must be written `string:…`. Soroban events carry at most
+four topics in total, and `topic` already occupies topic 0, so `topics` accepts at most three entries; more
+is rejected at validation time.
 
 `data` optionally constrains the event's decoded data. Each entry is a table with a JSON pointer into the data
 and a comparison:
@@ -817,6 +852,12 @@ type   = "EventEmitted"
 topic  = "string:Transfer"
 topics = ["address:GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN"]
 ```
+
+### `NoActivity`
+Fires when the watched contract has had no transactions for at least `minutes` minutes. Because the contract
+is only checked once per poll interval, a threshold shorter than two effective poll intervals can report
+silence that merely reflects the polling schedule; TxWatch logs a warning in that case. The effective
+interval is the contract's own `poll_interval_seconds` when set, otherwise the top-level value.
 
 ### `ContractUpgraded`
 Fires when the watched contract's executable changes, i.e. its WASM hash is replaced. This catches upgrades
