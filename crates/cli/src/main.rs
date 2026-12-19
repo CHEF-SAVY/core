@@ -519,6 +519,16 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            if !cfg.destinations.is_empty() {
+                println!("  named destinations    : {}", cfg.destinations.len());
+                for (name, destination) in &cfg.destinations {
+                    println!(
+                        "    - {}: {}",
+                        name,
+                        describe_destination(destination)
+                    );
+                }
+            }
             println!();
             for c in &cfg.contracts {
                 println!(
@@ -532,6 +542,12 @@ async fn main() -> Result<()> {
                 println!("    webhooks     : {}", destinations.len());
                 for destination in &destinations {
                     println!("      - {}", describe_destination(destination));
+                }
+                if !c.destination_names.is_empty() {
+                    println!(
+                        "    destination refs : {}",
+                        c.destination_names.join(", ")
+                    );
                 }
                 println!(
                     "    interval     : {}s{}",
@@ -1904,8 +1920,18 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
                 "rules": rules,
                 "horizon_url": horizon_url,
                 "explorer_url": c.network.explorer_base_url().map(|e| format!("{}/contract/{}", e, c.contract_id)),
+                "destination_names": c.destination_names,
                 "webhooks": c.destinations().iter().map(destination_summary_json).collect::<Vec<_>>(),
             })
+        })
+        .collect();
+    let named_destinations: Vec<_> = cfg
+        .destinations
+        .iter()
+        .map(|(name, destination)| {
+            let mut summary = destination_summary_json(destination);
+            summary["name"] = serde_json::Value::from(name.clone());
+            summary
         })
         .collect();
     // #410: each include pattern with the number of files it matched.
@@ -1938,6 +1964,7 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
         "max_pages_per_cycle": cfg.max_pages_per_cycle,
         "concurrency": cfg.concurrency,
         "readiness_policy": cfg.readiness_policy,
+        "destinations": named_destinations,
         "contracts": contracts,
     })
 }
@@ -2042,17 +2069,19 @@ fn undeliverable_rule_findings_json(cfg: &AppConfig) -> Vec<serde_json::Value> {
 /// One-line description of a destination for `validate`. Secrets and routing
 /// keys are shown only as set/none and header values are redacted.
 fn describe_destination(destination: &WebhookDestination) -> String {
-    let mut parts = vec![
-        format!("format: {}", destination.format),
-        format!(
-            "secret: {}",
-            if destination.secret.is_some() {
-                "set"
-            } else {
-                "none"
-            }
-        ),
-    ];
+    let mut parts = Vec::new();
+    if let Some(name) = destination.name.as_deref() {
+        parts.push(format!("name: {}", name));
+    }
+    parts.push(format!("format: {}", destination.format));
+    parts.push(format!(
+        "secret: {}",
+        if destination.secret.is_some() {
+            "set"
+        } else {
+            "none"
+        }
+    ));
     if !destination.headers.is_empty() {
         parts.push(format!(
             "headers: {}",
@@ -2081,7 +2110,7 @@ fn destination_summary_json(destination: &WebhookDestination) -> serde_json::Val
         .iter()
         .map(|(name, _)| (name.to_owned(), serde_json::Value::from(REDACTED)))
         .collect();
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "url": destination.url,
         "format": destination.format,
         "secret_set": destination.secret.is_some(),
@@ -2090,7 +2119,11 @@ fn destination_summary_json(destination: &WebhookDestination) -> serde_json::Val
         "mtls_set": destination.client_cert.is_some(),
         "min_severity": destination.min_severity,
         "rule_types": destination.rule_types,
-    })
+    });
+    if let Some(name) = destination.name.as_deref() {
+        summary["name"] = serde_json::Value::from(name);
+    }
+    summary
 }
 
 /// Every `WebhookFormat` variant name, in declaration order, for help and

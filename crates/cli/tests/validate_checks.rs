@@ -1057,6 +1057,7 @@ async fn check_webhooks_fails_on_malformed_pem() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
+        combined
         combined.contains("webhooks[0].client_cert"),
         "expected indexed field path 'webhooks[0].client_cert' in: {combined}"
     );
