@@ -17,14 +17,23 @@ pub struct StateDocument {
     /// NoActivity states keyed by contract name, then by stable rule identity.
     #[serde(default)]
     pub no_activity: HashMap<String, HashMap<String, NoActivityState>>,
+    /// Unix seconds of each contract's last successful poll, keyed by cursor
+    /// key. Written at most once per [`POLL_HEARTBEAT_SECS`] per contract and
+    /// read by `txwatch status` (#638).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub polled_at: HashMap<String, i64>,
 }
+
+/// How often a contract's `polled_at` is written to disk while nothing else
+/// about it changes, so an idle instance does not rewrite the state file on
+/// every poll.
+pub const POLL_HEARTBEAT_SECS: i64 = 60;
 
 impl StateDocument {
     pub fn from_cursors(cursors: HashMap<String, String>) -> Self {
         Self {
             cursors,
-            cooldowns: HashMap::new(),
-            no_activity: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -37,6 +46,7 @@ impl StateDocument {
             cursors,
             cooldowns,
             no_activity,
+            polled_at: HashMap::new(),
         }
     }
 }
@@ -175,6 +185,9 @@ pub fn prune_state(cfg: &AppConfig, mut doc: StateDocument) -> StateDocument {
     let mut valid_rule_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
     for contract in &cfg.contracts {
         // Issue #375: state is keyed by cursor key, as the writer stores it.
+        // Issue #604: cursor keys are derived from the network id, never from
+        // a custom network's display `name`, so renaming a custom network does
+        // not orphan its persisted cursors.
         valid_contracts.insert(contract.cursor_key());
         for rule in &contract.rules {
             valid_rule_hashes.insert(txwatch_rules::rule_identity(rule));
@@ -182,6 +195,7 @@ pub fn prune_state(cfg: &AppConfig, mut doc: StateDocument) -> StateDocument {
     }
 
     doc.cooldowns.retain(|key, _| valid_contracts.contains(key));
+    doc.polled_at.retain(|key, _| valid_contracts.contains(key));
 
     doc.no_activity.retain(|contract, states| {
         if !valid_contracts.contains(contract) {
@@ -290,6 +304,8 @@ enum WriterMessage {
     /// Replace the whole document (e.g. the full snapshot taken on shutdown
     /// or reload) and write it.
     Replace(StateDocument),
+    /// Record a contract's successful poll at the given Unix time.
+    Polled { cursor_key: String, at: i64 },
     /// Acknowledge once every earlier message has been written.
     Flush(tokio::sync::oneshot::Sender<()>),
     /// Stop after every earlier message has been written. Explicit, so
@@ -315,6 +331,18 @@ impl StateHandle {
     pub fn replace(&self, doc: StateDocument) {
         if let Some(s) = &self.sender {
             let _ = s.send(WriterMessage::Replace(doc));
+        }
+    }
+
+    /// Record that the contract with `cursor_key` polled successfully at `at`
+    /// (Unix seconds). Only written when the previous write for it is at least
+    /// [`POLL_HEARTBEAT_SECS`] old, or alongside any other change.
+    pub fn record_poll(&self, cursor_key: &str, at: i64) {
+        if let Some(s) = &self.sender {
+            let _ = s.send(WriterMessage::Polled {
+                cursor_key: cursor_key.to_owned(),
+                at,
+            });
         }
     }
 
@@ -350,6 +378,11 @@ impl StateWriter {
 
 /// The file the state document is read from and written to: `state_file`,
 /// falling back to `cursor_file`. Loading and writing must agree on this.
+///
+/// Issue #603: the config layer resolves both paths relative to the config
+/// file, so the values here are already absolute (or explicitly relative to
+/// the working directory when the user wrote them that way). No further
+/// resolution happens in this module.
 pub fn state_path(cfg: &AppConfig) -> Option<&str> {
     cfg.state_file.as_deref().or(cfg.cursor_file.as_deref())
 }
@@ -370,6 +403,8 @@ pub fn spawn_state_writer(state_path: Option<&str>, initial: StateDocument) -> S
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WriterMessage>();
     let join = tokio::spawn(async move {
         let mut current_doc = initial;
+        // When each contract's `polled_at` was last written to disk.
+        let mut polled_written: HashMap<String, i64> = current_doc.polled_at.clone();
         while let Some(message) = rx.recv().await {
             match message {
                 WriterMessage::Update(update) => {
@@ -383,7 +418,23 @@ pub fn spawn_state_writer(state_path: Option<&str>, initial: StateDocument) -> S
                         .no_activity
                         .insert(update.cursor_key, update.no_activity);
                 }
-                WriterMessage::Replace(doc) => current_doc = doc,
+                WriterMessage::Replace(mut doc) => {
+                    // Snapshots are built from cursors, cooldowns and
+                    // NoActivity state only; keep the poll times.
+                    for (key, at) in std::mem::take(&mut current_doc.polled_at) {
+                        doc.polled_at.entry(key).or_insert(at);
+                    }
+                    current_doc = doc;
+                }
+                WriterMessage::Polled { cursor_key, at } => {
+                    current_doc.polled_at.insert(cursor_key.clone(), at);
+                    let recent = polled_written
+                        .get(&cursor_key)
+                        .is_some_and(|written| at.saturating_sub(*written) < POLL_HEARTBEAT_SECS);
+                    if recent {
+                        continue;
+                    }
+                }
                 WriterMessage::Flush(ack) => {
                     let _ = ack.send(());
                     continue;
@@ -391,6 +442,7 @@ pub fn spawn_state_writer(state_path: Option<&str>, initial: StateDocument) -> S
                 WriterMessage::Shutdown => break,
             }
             // #446: write off the async workers; #445: never drop errors silently.
+            polled_written.clone_from(&current_doc.polled_at);
             let doc = current_doc.clone();
             let target = path.clone();
             match tokio::task::spawn_blocking(move || write_state_blocking(&target, &doc)).await {

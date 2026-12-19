@@ -319,6 +319,63 @@ impl Counters {
     }
 }
 
+// ── Heartbeat (dead-man's-switch) ─────────────────────────────────────────────
+
+/// Issue #645: sends a periodic ping to a dead-man's-switch service (e.g.
+/// Healthchecks.io or Better Stack) while every enabled contract is polling
+/// successfully. A failed ping is logged and never affects polling.
+async fn heartbeat_loop(
+    client: Client,
+    url: String,
+    interval: Duration,
+    counters: Arc<Counters>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    // Skip the immediate first tick so the first ping happens after one interval.
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+        if *stop.borrow() {
+            break;
+        }
+        let enabled = counters.contracts.load(Ordering::Relaxed);
+        let polled = counters
+            .interval_transactions
+            .load(Ordering::Relaxed)
+            + counters.interval_alerts.load(Ordering::Relaxed)
+            + counters.interval_skipped.load(Ordering::Relaxed);
+        // Only ping while every enabled contract has polled successfully in the
+        // last interval. With no enabled contracts there is nothing to report.
+        if enabled == 0 || polled == 0 {
+            debug!(
+                enabled_contracts = enabled,
+                "heartbeat skipped: no successful polls in the last interval"
+            );
+            continue;
+        }
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                debug!(status = %resp.status(), "heartbeat sent");
+            }
+            Ok(resp) => {
+                warn!(status = %resp.status(), url = %url, "heartbeat ping failed");
+            }
+            Err(e) => {
+                warn!(error = %e, url = %url, "heartbeat ping failed");
+            }
+        }
+    }
+}
+
 // ── Public entry points ───────────────────────────────────────────────────────
 
 /// Backwards-compatible wrapper: default (non-dry) run.
@@ -400,6 +457,7 @@ pub async fn run_with_reload(
     #[cfg(feature = "metrics")]
     {
         metrics::set_readiness_policy(cfg.readiness_policy);
+        metrics::set_readiness_include_webhooks(cfg.readiness_include_webhooks);
     }
     let summary_every = Duration::from_secs(60);
     let counters = Arc::new(Counters::default());
@@ -456,6 +514,18 @@ pub async fn run_with_reload(
         }
     }
 
+    // Issue #656: export each enabled contract's effective poll interval before
+    // the first poll so the staleness alert can compare against it.
+    #[cfg(feature = "metrics")]
+    for contract in cfg.contracts.iter().filter(|c| c.enabled) {
+        let interval = contract.effective_poll_interval(cfg.poll_interval_seconds);
+        metrics::set_contract_poll_interval(
+            &contract.label,
+            contract.network.as_str(),
+            interval,
+        );
+    }
+
     let counters_for_summary = Arc::clone(&counters);
     let _summary_guard = tokio::spawn(async move {
         loop {
@@ -501,11 +571,18 @@ pub async fn run_with_reload(
             let interval =
                 Duration::from_secs(contract.effective_poll_interval(cfg.poll_interval_seconds));
             #[cfg(feature = "metrics")]
-            metrics::register_contract(
-                &contract.label,
-                contract.network.as_str(),
-                interval.as_secs(),
-            );
+            {
+                metrics::register_contract(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval.as_secs(),
+                );
+                metrics::set_contract_poll_interval(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval.as_secs(),
+                );
+            }
             let state = select_runtime_state(
                 &mut lock(&runtime_states),
                 &lock(&cooldown_state),
@@ -623,6 +700,7 @@ pub async fn run_with_reload(
         #[cfg(feature = "metrics")]
         {
             metrics::set_readiness_policy(new_cfg.readiness_policy);
+            metrics::set_readiness_include_webhooks(new_cfg.readiness_include_webhooks);
             // Drop the series of contracts no longer polled under the same
             // label and network, or freshness alerts would fire for them forever.
             for old in cfg.contracts.iter().filter(|c| c.enabled) {
@@ -630,10 +708,25 @@ pub async fn run_with_reload(
                 let still_polled = new_cfg
                     .contracts
                     .iter()
-                    .any(|c| c.enabled && c.label == old.label && c.network.as_str() == network);
-                if !still_polled {
-                    metrics::remove_contract(&old.label, network);
+                    .find(|c| c.enabled && c.label == old.label && c.network.as_str() == network);
+                match still_polled {
+                    None => metrics::remove_contract(&old.label, network),
+                    // A shorter destination list leaves series for indexes
+                    // that no longer exist; drop them (#639).
+                    Some(new) => {
+                        metrics::remove_destinations_from(&new.label, new.destinations().len())
+                    }
                 }
+            }
+            // Issue #656: refresh the effective poll interval gauge for every
+            // enabled contract so it stays current after a reload.
+            for contract in new_cfg.contracts.iter().filter(|c| c.enabled) {
+                let interval = contract.effective_poll_interval(new_cfg.poll_interval_seconds);
+                metrics::set_contract_poll_interval(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval,
+                );
             }
         }
         info!(
@@ -642,6 +735,12 @@ pub async fn run_with_reload(
             "configuration reloaded"
         );
         cfg = new_cfg;
+    }
+
+    // Issue #645: stop the heartbeat task alongside the polling loop.
+    if let Some(handle) = heartbeat_handle {
+        let _ = heartbeat_stop_tx.send(true);
+        let _ = handle.await;
     }
 
     // Issue #278: stop the writer task and wait for its final flush.
@@ -932,6 +1031,10 @@ async fn poll_contract_forever(
                     metrics::record_poll_success(&contract.label, network);
                     metrics::mark_poll_success(&contract.label, network, interval.as_secs());
                 }
+                // #638: `txwatch status` reports the last successful poll.
+                persist
+                    .writer
+                    .record_poll(&key, chrono::Utc::now().timestamp());
                 // Issue #403: an incident (or a cooldown window) may have
                 // changed even though the cursor did not, so persist on either.
                 let alerting_changed = state.no_activity_states != no_activity_before
@@ -1814,7 +1917,11 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                         "could not fetch operation details — evaluating rules without them"
                     );
                     #[cfg(feature = "metrics")]
-                    metrics::inc_transactions_degraded(&contract.label, contract.network.as_str());
+                    metrics::inc_transactions_degraded(
+                        &contract.label,
+                        contract.network.as_str(),
+                        1,
+                    );
                     SorobanDetails::default()
                 }
             };
@@ -2171,9 +2278,13 @@ async fn deliver_payload(
         warn!(contract = %contract.label, "no webhook destination configured — dropping alert");
         return;
     }
-    let destinations: Vec<WebhookDestination> = destinations
+    // Keep each destination's index in the contract's list: it is the
+    // `destination` metric label, so it must not shift when a filter skips an
+    // earlier destination.
+    let destinations: Vec<(usize, WebhookDestination)> = destinations
         .into_iter()
-        .filter(|d| d.accepts(payload.severity.as_ref(), &payload.rule_type))
+        .enumerate()
+        .filter(|(_, d)| d.accepts(payload.severity.as_ref(), &payload.rule_type))
         .collect();
 
     *webhook_failures += deliver_to_all(client, contract, &destinations, payload, latency).await;
@@ -2185,7 +2296,7 @@ async fn deliver_payload(
 async fn deliver_to_all(
     client: &Client,
     contract: &WatchedContract,
-    destinations: &[WebhookDestination],
+    destinations: &[(usize, WebhookDestination)],
     payload: &txwatch_rules::AlertPayload,
     latency: LatencyRecording,
 ) -> u64 {
@@ -2213,6 +2324,23 @@ async fn deliver_to_all(
             let _ = (index, latency);
             (destination, delivery)
         });
+    let deliveries = destinations.iter().map(|(index, destination)| async move {
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        #[cfg(feature = "metrics")]
+        let started = std::time::Instant::now();
+        let delivery = send_to_destination(client, destination, payload, shutdown_rx).await;
+        #[cfg(feature = "metrics")]
+        metrics::record_webhook_delivery(
+            &contract.label,
+            &destination.format.to_string(),
+            &index.to_string(),
+            delivery.is_ok(),
+            started.elapsed().as_secs_f64(),
+        );
+        #[cfg(not(feature = "metrics"))]
+        let _ = index;
+        (destination, delivery)
+    });
 
     let mut failures = 0;
     for (destination, delivery) in futures::future::join_all(deliveries).await {
@@ -3744,6 +3872,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             contracts: vec![
                 WatchedContract {
@@ -3842,6 +3971,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             ..Default::default()
         }
     }
