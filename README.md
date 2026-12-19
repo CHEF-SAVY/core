@@ -158,6 +158,36 @@ services:
 To watch contracts on a local standalone network, `docker compose -f docker-compose.local.yml up`
 starts `stellar/quickstart --local` together with TxWatch using [`config/local.toml`](config/local.toml).
 
+### Updating pinned image digests
+
+Both `docker-compose.yml` and `docker-compose.local.yml` pin images by digest
+(`image: repo@sha256:…`). A digest that does not exist in the registry makes
+`docker compose up` fail before any container starts, so the pins must be
+refreshed whenever an upstream image is updated.
+
+Look up the current repo digest for an image tag:
+
+```bash
+# Option 1: buildx (no pull required)
+docker buildx imagetools inspect stellar/quickstart:testing --format '{{json .Manifest.Digest}}'
+
+# Option 2: pull and read the RepoDigests line
+docker pull stellar/quickstart:testing
+docker image inspect stellar/quickstart:testing --format '{{index .RepoDigests 0}}'
+```
+
+The second command prints `stellar/quickstart@sha256:<digest>`; copy the
+`sha256:…` part into the `image:` field of the Compose file(s). Repeat for every
+pinned image, then verify the pins resolve:
+
+```bash
+docker compose pull
+docker compose -f docker-compose.local.yml pull
+```
+
+CI runs `docker compose pull` on every change, so a stale or placeholder digest
+fails the build instead of failing on a developer's machine.
+
 For Kubernetes, a Helm chart lives in [`deploy/helm/txwatch`](deploy/helm/txwatch); see [docs/kubernetes.md](docs/kubernetes.md).
 
 For local development with webhook testing, see [Local Development with Docker Compose](#local-development-with-docker-compose) in [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -392,6 +422,9 @@ TxWatch uses `tracing` spans to correlate work across each poll cycle and webhoo
 - `txwatch-notifier::send_webhook` creates a span with `contract` and `rule` fields before sending the webhook request.
 
 Set `RUST_LOG=info` or a more specific filter to view structured tracing output in the CLI.
+Logs are written to **stderr**, so stdout carries only command output (`validate --format json`,
+`schema`, `replay`, ...) and can be piped safely. An invalid `RUST_LOG` value is reported with a
+warning and the default `info` level is used.
 
 Logs are human-readable text by default. For log pipelines (Loki, Datadog, CloudWatch), pass
 `--log-format json` or set `TXWATCH_LOG_FORMAT=json` to emit one JSON object per line. Event
@@ -450,6 +483,46 @@ Ready-made alerting rules for TxWatch's own health (stale polls, consecutive pol
 webhook failure rate) are in [`deploy/prometheus/txwatch-alerts.yml`](deploy/prometheus/txwatch-alerts.yml)
 and a Grafana dashboard is in [`deploy/grafana/txwatch.json`](deploy/grafana/txwatch.json).
 
+### Dead-man's-switch heartbeat
+
+If the host, the network or TxWatch itself fails, the result is silence — which looks
+the same as "no alerts". For teams that don't run Prometheus, TxWatch can ping an
+external dead-man's-switch service while it is healthy.
+
+Configure it at the top level of `txwatch.toml`:
+
+```toml
+heartbeat_url = "https://hc-ping.com/00000000-0000-0000-0000-000000000000"
+heartbeat_interval_seconds = 60
+```
+
+- `heartbeat_url` — URL pinged with an HTTP `GET` (or `POST`, depending on the service).
+  Omit it to disable heartbeats.
+- `heartbeat_interval_seconds` — how often to ping while healthy. Defaults to `60`.
+
+A ping is sent only while the enabled contracts are polling successfully: if every
+enabled contract's last poll failed (or no poll has succeeded yet), the ping is skipped
+so the external service notices the silence and alerts you. Failed pings are logged and
+counted, but never affect polling or alert delivery.
+
+**Healthchecks.io** — create a check, copy its ping URL, and set the period to match
+`heartbeat_interval_seconds` (plus a grace period):
+
+```toml
+heartbeat_url = "https://hc-ping.com/1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"
+heartbeat_interval_seconds = 60
+```
+
+**Better Stack (Logtail) Uptime** — create a Heartbeat monitor, copy its URL, and set the
+expected period to match:
+
+```toml
+heartbeat_url = "https://uptime.betterstack.com/api/v1/heartbeat/abc123def456"
+heartbeat_interval_seconds = 60
+```
+
+Any service that accepts a plain HTTP request on a URL works the same way.
+
 ---
 
 ## How a transaction flows through TxWatch
@@ -488,6 +561,79 @@ and a Grafana dashboard is in [`deploy/grafana/txwatch.json`](deploy/grafana/txw
 |---|---|
 | [tx-watch-web](https://github.com/Tx-wats/web) | Web dashboard for alert history and contract management |
 | [tx-watch-contracts](https://github.com/Tx-wats/contracts) | Example Soroban contracts to monitor with TxWatch |
+
+---
+
+## Verifying release artifacts
+
+Every release publishes, alongside the binaries and the container image:
+
+- **Build provenance attestations** (SLSA) for each binary archive and for the container image
+- A **CycloneDX SBOM** (`sbom.cdx.json`) describing the dependencies of the release
+- A **`SHA256SUMS`** file with the SHA-256 checksum of every artifact, signed with
+  `SHA256SUMS.sig` and `SHA256SUMS.pem` (cosign keyless) and `SHA256SUMS.asc` (GPG)
+
+### Verify build provenance
+
+Binaries (replace the archive name with the one you downloaded):
+
+```bash
+gh attestation verify txwatch-x86_64-unknown-linux-gnu.tar.gz \
+  --repo Tx-wats/core
+```
+
+Container image:
+
+```bash
+gh attestation verify oci://ghcr.io/tx-wats/txwatch:latest \
+  --repo Tx-wats/core
+```
+
+### Verify the signed checksums
+
+With cosign (keyless, using the GitHub Actions OIDC identity):
+
+```bash
+cosign verify-blob SHA256SUMS \
+  --bundle SHA256SUMS.sig \
+  --certificate SHA256SUMS.pem \
+  --certificate-identity-regexp 'https://github.com/Tx-wats/core/.*' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Or with GPG:
+
+```bash
+gpg --verify SHA256SUMS.asc SHA256SUMS
+```
+
+Then check the downloaded artifacts against the verified checksum file:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+### Inspect the SBOM
+
+The SBOM is published as a CycloneDX JSON document (`sbom.cdx.json`) attached to the release.
+List the components it contains:
+
+```bash
+jq -r '.components[] | "\(.name) \(.version)"' sbom.cdx.json
+```
+
+Or scan it with a tool such as [grype](https://github.com/anchore/grype):
+
+```bash
+grype sbom:sbom.cdx.json
+```
+
+The same SBOM is attached to the container image as an attestation:
+
+```bash
+cosign download attestation oci://ghcr.io/tx-wats/txwatch:latest \
+  --predicate-type https://cyclonedx.org/bom | jq -r '.payload' | base64 -d | jq .
+```
 
 ---
 
@@ -533,3 +679,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 - #287: A Debug Log Message Contains a Long Run of Embedded Spaces
 <!-- handsoff-issue-290 -->
 - #290: `SorobanEventStreamer` "Stream" Mode Calls a Non-Existent Endpoint and Hangs
+
+<!-- handsoff-issue-645 -->
+- #645: Heartbeat pings are skipped when no enabled contracts are configured
+<!-- handsoff-issue-646 -->
+- #646: Compose image digests must be refreshed manually when upstream tags move

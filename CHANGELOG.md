@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--features metrics` builds again, so the Docker image can be built (#639): `inc_transactions_degraded` gets its count, stale destination series are found through `Collector::collect()`, the CLI calls `serve_metrics` with the arguments it takes, and the documented `readiness_include_webhooks` setting now exists. The metrics server also gives hyper a timer, without which every connection panicked because `header_read_timeout` is set.
 - `txwatch_webhook_destination_unhealthy` is now set from delivery results (1 after a delivery fails all retries, 0 after a success) and keeps each destination's index in the contract's list even when severity or rule-type filters skip an earlier destination. A reload that removes a destination deletes its series (#639).
 - The metrics accept loop stops when its shutdown sender is dropped instead of spinning a CPU core, and waits for a connection slot and for shutdown together, so 64 slow clients can no longer delay shutdown by up to 30 s (#640).
+- `watch --watch-config` now watches the directory of every file the config depends on: included files in other directories (e.g. `../shared/*.toml`), and each webhook's `template_file`, `client_cert`, `client_key` and `ca_cert`. Templates and certificates are also checked for changes, so renewing a certificate triggers a reload. The set of watched directories is updated after every reload (#631).
+- An invalid `RUST_LOG` is no longer silently replaced by `info`: a warning names the bad value and the parse error. An unset or empty `RUST_LOG` still means `info` with no warning (#633).
+- On Windows a second Ctrl-C now forces an immediate exit with code 130, as on Unix; previously later presses were swallowed. Both platforms share the same shutdown logic and messages (#634).
 - State writer temp files now use unique names (`tempfile::NamedTempFile`) to prevent collisions between concurrent writers (async state writer, `save_cursors` on shutdown, reload migrations, `txwatch cursors` and `prune-cursors` commands) (#444).
 - State writer errors are now logged with `tracing::error!` instead of being silently discarded (#445).
 - `StateHandle::flush()` now waits for the writer to actually persist the latest state using a oneshot acknowledgement channel. The writer also batches queued updates with `try_recv` and runs writes in `spawn_blocking` to avoid blocking Tokio workers (#446).
@@ -35,15 +38,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CI test matrix now covers `ubuntu-latest`, `macos-latest` and `windows-latest`, including a Windows test that the cursor file is atomically replaced (#203).
 - `SourceAccount` gains an explicit `mode = "in" | "not_in"` with an `accounts` list, plus an `alert_unless` allowlist shorthand. `mode = "not_in"` never fires when the transaction has no source account, so it can safely express "alert on any unknown caller" (#250).
 - `cooldown_summary = true` on a rule emits a summary alert carrying the accumulated `suppressed_count` once the cooldown window expires, so matches suppressed at the end of a burst are reported (#259).
+- Custom networks accept an optional `name` in the network table. Names must be unique and must not shadow built-in networks; the name is used in payloads, logs and metric labels, while cursor keys keep using the stable network ID (#604).
+- File-based secrets: `secret_file` and `routing_key_file` (plus their shorthand equivalents) read secrets from files such as Docker secrets, systemd credentials or Vault agent sinks. One trailing newline is trimmed, empty files are rejected, files are re-read on reload, and file contents are never included in error messages (#605).
+- `[defaults]` block for contracts: contract-level fields (network, webhook, secret, format and common rules) can be set once and inherited by every contract. Lists such as `rules` are replaced by a contract's own list when present and otherwise inherited from `[defaults]`; `txwatch validate` shows the effective values, and `include`d files participate in the same resolution (#606).
+=======
 
 ### Changed
 
+- **Logs are now written to stderr instead of stdout** (#632). Command output such as `validate --format json`, `schema` and `replay` is no longer mixed with log lines, so it can be parsed safely. If you collect logs by redirecting stdout (`txwatch watch > txwatch.log`), redirect stderr instead (`2> txwatch.log` or `> txwatch.log 2>&1`). `--log-format` is unchanged. Docker and systemd capture both streams, so no change is needed there.
 - `evaluate()` now accepts `&EvalContext` and an optional `&WarningSuppressor` instead of five positional string arguments and no suppressor (#59, #60).
 - `WatchedContract::collect_errors` and `AppConfig::validate` now collect all validation errors before returning instead of stopping at the first failure (#60).
 - Rule evaluation errors are rate-limited: only the first occurrence and every 100th recurrence are logged (#60).
 - `SourceAccount`'s `allow`/`deny` fields are deprecated in favour of `mode` + `accounts`; both previously fired on list *membership*, which reversed the expected "alert on unknown caller" behaviour (#250).
 - `NoActivity` incidents now carry a unique `alert_id` per incident, and the recovery alert reuses its incident's `alert_id` so the two can be correlated (#254, #255).
 - `alert_id` now hashes the network cursor ID, the rule type, the rule label and the rule's index within its contract's `rules` list — previously it only hashed `contract_id`, `tx_hash` and `rule_triggered`, so two rules with identical labels on one contract (e.g. two `LargeTransfer(>=100XLM)` rules routed to different webhooks) produced the same ID and were deduplicated away by receivers (#252). **IDs change**: receivers that persist `alert_id` for deduplication will see new values for alerts generated after upgrading, so old entries can no longer be matched against new ones. `EvalContext` gains a `network_id` field and `check_no_activity` gains a `rule_index` parameter.
+- `cursor_file` and `state_file` are now resolved relative to the config file, matching `template_file`, certificates and `include` paths, instead of relative to the current working directory. Starting TxWatch from a different directory no longer creates a second empty state file and loses every contract's position. A warning is logged when a state file is found at the old working-directory-relative location (#603).
+=======
 
 ### Removed
 

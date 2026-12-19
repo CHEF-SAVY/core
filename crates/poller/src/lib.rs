@@ -317,6 +317,63 @@ impl Counters {
     }
 }
 
+// ── Heartbeat (dead-man's-switch) ─────────────────────────────────────────────
+
+/// Issue #645: sends a periodic ping to a dead-man's-switch service (e.g.
+/// Healthchecks.io or Better Stack) while every enabled contract is polling
+/// successfully. A failed ping is logged and never affects polling.
+async fn heartbeat_loop(
+    client: Client,
+    url: String,
+    interval: Duration,
+    counters: Arc<Counters>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let mut ticker = tokio::time::interval(interval);
+    // Skip the immediate first tick so the first ping happens after one interval.
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+                continue;
+            }
+        }
+        if *stop.borrow() {
+            break;
+        }
+        let enabled = counters.contracts.load(Ordering::Relaxed);
+        let polled = counters
+            .interval_transactions
+            .load(Ordering::Relaxed)
+            + counters.interval_alerts.load(Ordering::Relaxed)
+            + counters.interval_skipped.load(Ordering::Relaxed);
+        // Only ping while every enabled contract has polled successfully in the
+        // last interval. With no enabled contracts there is nothing to report.
+        if enabled == 0 || polled == 0 {
+            debug!(
+                enabled_contracts = enabled,
+                "heartbeat skipped: no successful polls in the last interval"
+            );
+            continue;
+        }
+        match client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                debug!(status = %resp.status(), "heartbeat sent");
+            }
+            Ok(resp) => {
+                warn!(status = %resp.status(), url = %url, "heartbeat ping failed");
+            }
+            Err(e) => {
+                warn!(error = %e, url = %url, "heartbeat ping failed");
+            }
+        }
+    }
+}
+
 // ── Public entry points ───────────────────────────────────────────────────────
 
 /// Backwards-compatible wrapper: default (non-dry) run.
@@ -455,6 +512,18 @@ pub async fn run_with_reload(
         }
     }
 
+    // Issue #656: export each enabled contract's effective poll interval before
+    // the first poll so the staleness alert can compare against it.
+    #[cfg(feature = "metrics")]
+    for contract in cfg.contracts.iter().filter(|c| c.enabled) {
+        let interval = contract.effective_poll_interval(cfg.poll_interval_seconds);
+        metrics::set_contract_poll_interval(
+            &contract.label,
+            contract.network.as_str(),
+            interval,
+        );
+    }
+
     let counters_for_summary = Arc::clone(&counters);
     let _summary_guard = tokio::spawn(async move {
         loop {
@@ -500,11 +569,18 @@ pub async fn run_with_reload(
             let interval =
                 Duration::from_secs(contract.effective_poll_interval(cfg.poll_interval_seconds));
             #[cfg(feature = "metrics")]
-            metrics::register_contract(
-                &contract.label,
-                contract.network.as_str(),
-                interval.as_secs(),
-            );
+            {
+                metrics::register_contract(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval.as_secs(),
+                );
+                metrics::set_contract_poll_interval(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval.as_secs(),
+                );
+            }
             let state = select_runtime_state(
                 &mut lock(&runtime_states),
                 &lock(&cooldown_state),
@@ -640,6 +716,16 @@ pub async fn run_with_reload(
                     }
                 }
             }
+            // Issue #656: refresh the effective poll interval gauge for every
+            // enabled contract so it stays current after a reload.
+            for contract in new_cfg.contracts.iter().filter(|c| c.enabled) {
+                let interval = contract.effective_poll_interval(new_cfg.poll_interval_seconds);
+                metrics::set_contract_poll_interval(
+                    &contract.label,
+                    contract.network.as_str(),
+                    interval,
+                );
+            }
         }
         info!(
             contracts = new_cfg.contracts.len(),
@@ -647,6 +733,12 @@ pub async fn run_with_reload(
             "configuration reloaded"
         );
         cfg = new_cfg;
+    }
+
+    // Issue #645: stop the heartbeat task alongside the polling loop.
+    if let Some(handle) = heartbeat_handle {
+        let _ = heartbeat_stop_tx.send(true);
+        let _ = handle.await;
     }
 
     // Issue #278: stop the writer task and wait for its final flush.
