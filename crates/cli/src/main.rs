@@ -503,6 +503,13 @@ async fn main() -> Result<()> {
             }
             println!("  poll_interval_seconds : {}", cfg.poll_interval_seconds);
             println!("  contracts             : {}", cfg.contracts.len());
+            // #603: state and cursor files resolve relative to the config file.
+            if let Some(state) = cfg.state_file.as_deref() {
+                println!("  state_file            : {}", state);
+            }
+            if let Some(cursor) = cfg.cursor_file.as_deref() {
+                println!("  cursor_file           : {}", cursor);
+            }
             // #410: report how many files each include pattern matched.
             if !cfg.include_matches.is_empty() {
                 println!("  includes              :");
@@ -531,6 +538,7 @@ async fn main() -> Result<()> {
             }
             println!();
             for c in &cfg.contracts {
+                // #604: custom networks report their configured name.
                 println!(
                     "  [{network}] {label}{disabled}",
                     network = c.network.display_name(),
@@ -1030,6 +1038,7 @@ async fn main() -> Result<()> {
                         .with_context(|| format!("failed to write '{}'", tmp.display()))?;
                     fs::rename(&tmp, cursor_path)
                         .with_context(|| format!("failed to replace '{}'", cursor_file))?;
+                    println!("Updated cursor for '
                     println!("Updated cursor for '{}' (key: {}) to: {}", contract_label, key, new_cursor);
                 }
                 CursorsAction::Reset { contract: contract_label } => {

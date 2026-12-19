@@ -938,6 +938,39 @@ fn validate_horizon_check_output_includes_contract_attribution() {
     );
 }
 
+/// #606: `[defaults]` supplies contract-level fields; `validate` must show the
+/// effective merged values for each contract.
+#[test]
+fn validate_shows_effective_values_from_defaults() {
+    const DEFAULTS_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[defaults]
+network     = "testnet"
+webhook_url = "https://hooks.example.com/default"
+enabled     = true
+
+[[contracts]]
+label       = "Inherits Defaults"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+
+[[contracts]]
+label       = "Overrides Webhook"
+contract_id = "CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526"
+webhook_url = "https://hooks.example.com/override"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_defaults_test.toml");
+    fs::write(&path, DEFAULTS_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
 /// #607: top-level `[destinations.<name>]` tables can be referenced by
 /// contracts and rules.
 #[test]
@@ -1020,12 +1053,29 @@ mtls_key    = "{}"
 
     assert!(
         output.status.success(),
+        "expected exit code 0 for valid config:\n{}",
         "expected exit code 0 for valid named destination config:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
+        stdout.contains("https://hooks.example.com/default"),
+        "expected inherited default webhook in output:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("https://hooks.example.com/override"),
+        "expected per-contract webhook override in output:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("[Stellar Testnet] Inherits Defaults"),
+        "expected inherited network to be shown:\n{}",
+        stdout
+    );
+
+    // JSON output must expose the effective values too.
         stdout.contains("https://hooks.slack.com/services/T/B/X"),
         "expected named slack destination in output:\n{}",
         stdout
@@ -1091,6 +1141,34 @@ poll_interval_seconds = 10
         ])
         .output()
         .expect("failed to run txwatch");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let contracts = json["contracts"].as_array().unwrap();
+    assert_eq!(contracts.len(), 2);
+    assert_eq!(contracts[0]["network"], "testnet");
+    assert_eq!(contracts[0]["webhook_url"], "https://hooks.example.com/default");
+    assert_eq!(contracts[1]["webhook_url"], "https://hooks.example.com/override");
+}
+
+/// #604: custom networks with a `name` must be reported by that name rather
+/// than the generic `custom` value.
+#[test]
+fn validate_reports_custom_network_display_name() {
+    const CUSTOM_NETWORK_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[networks]]
+name        = "staging"
+horizon_url = "https://horizon.staging.example.com"
+passphrase  = "Staging Network ; 2024"
+
+[[contracts]]
+label       = "Staging Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "staging"
+webhook_url = "https://hooks.example.com/staging"
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let json: serde_json::Value =
@@ -1153,6 +1231,8 @@ webhook_format = "template"
   type = "AnyTransaction"
 "#;
 
+    let path = env::temp_dir().join("txwatch_validate_custom_network_test.toml");
+    fs::write(&path, CUSTOM_NETWORK_CONFIG).unwrap();
     let path = env::temp_dir().join("txwatch_validate_unknown_destination_test.toml");
     fs::write(&path, UNKNOWN_CONFIG).unwrap();
     let path = env::temp_dir().join("txwatch_validate_shorthand_template_test.toml");
@@ -1173,6 +1253,23 @@ webhook_url = "https://hooks.example.com/test"
         .output()
         .expect("failed to run txwatch");
 
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for valid config:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("staging"),
+        "expected custom network name in output:\n{}",
+        stdout
+    );
+    assert!(
+        stdout.contains("https://horizon.staging.example.com"),
+        "expected custom horizon url in output:\n{}",
+        stdout
+    );
     assert_eq!(
         output.status.code(),
         Some(1),
@@ -1278,6 +1375,41 @@ destination = "slack_ops"
         ])
         .output()
         .expect("failed to run txwatch");
+    assert!(output.status.success());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["contracts"][0]["network"], "staging");
+    assert_eq!(
+        json["contracts"][0]["horizon_url"],
+        "https://horizon.staging.example.com"
+    );
+}
+
+/// #605: secret files must be reported as set booleans, and their contents
+/// must never be printed.
+#[test]
+fn validate_reports_secret_file_sources_without_leaking_contents() {
+    let dir = env::temp_dir();
+    let secret_path = dir.join("txwatch_validate_secret_file_test.secret");
+    let routing_key_path = dir.join("txwatch_validate_routing_key_file_test.secret");
+    fs::write(&secret_path, "file-secret-value\n").unwrap();
+    fs::write(&routing_key_path, "file-routing-key-value\n").unwrap();
+
+    let config = format!(
+        r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "File Secret Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.webhooks]]
+  url               = "https://events.pagerduty.com/v2/enqueue"
+  format            = "pagerduty"
+  routing_key_file  = "{}"
 
     assert!(
         output.status.success(),
@@ -1333,6 +1465,11 @@ mtls_key    = "{}"
   [[contracts.rules]]
   type = "AnyTransaction"
 "#,
+        routing_key_path.to_str().unwrap()
+    );
+
+    let path = dir.join("txwatch_validate_secret_file_config_test.toml");
+    fs::write(&path, config).unwrap();
         key_path.to_str().unwrap()
     );
     let config_path = dir.join("txwatch_mtls_strict_test.toml");
@@ -1341,6 +1478,10 @@ mtls_key    = "{}"
     let output = txwatch_bin()
         .args([
             "--config",
+            path.to_str().unwrap(),
+            "validate",
+            "--format",
+            "json",
             config_path.to_str().unwrap(),
             "validate",
             "--strict-key-permissions",
@@ -1349,6 +1490,27 @@ mtls_key    = "{}"
         .expect("failed to run txwatch");
 
     assert!(
+        output.status.success(),
+        "expected exit code 0 for valid config:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("file-secret-value"),
+        "secret file contents must not be printed:\n{}",
+        stdout
+    );
+    assert!(
+        !stdout.contains("file-routing-key-value"),
+        "routing key file contents must not be printed:\n{}",
+        stdout
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let webhooks = json["contracts"][0]["webhooks"].as_array().unwrap();
+    assert_eq!(webhooks.len(), 2);
+    assert_eq!(webhooks[1]["routing_key_set"], true);
         !output.status.success(),
         "strict key permission mode must reject a group-readable mTLS key"
 

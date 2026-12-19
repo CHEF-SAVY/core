@@ -26,8 +26,9 @@ The schema is also available from the CLI with `txwatch schema`. CI verifies tha
 |-------------------------------|-----------------|----------|---------|-------------|
 | `poll_interval_seconds`       | u64             | no       | `10`    | How often to poll Horizon (seconds). Must be ≥ 5 and ≤ 3600. Each contract can override it (see below). |
 | `contracts`                   | array of tables | yes      | —       | The `[[contracts]]` entries (see below). At least one is required; labels must be unique (case-insensitive), and each `(network, contract_id)` pair may appear only once. |
-| `cursor_file`                 | string (path)   | no       | unset   | JSON file used to persist the per-contract cursor map. Loaded on startup and rewritten after each poll cycle. When unset, cursors start at Horizon's `now` and are not persisted. A missing or unparsable file falls back to `now`. Cursors are keyed `<network>:<contract_id>`; a file written by an older version (keyed by bare contract ID) is migrated automatically, except for a contract ID watched on several networks, which starts from `now`. See [Cursor file locking and state](#cursor-file-locking-and-state). |
-| `state_file`                  | string (path)   | no       | unset   | JSON file used to persist runtime state that is not a cursor: per-rule cooldowns, `NoActivity` incident state and `Rate` windows. Loaded on startup and rewritten after each poll cycle. When unset, this state is kept in memory and resets on restart. Supports [environment interpolation](#environment-variable-interpolation). See [State file](#state-file). |
+| `cursor_file`                 | string (path)   | no       | unset   | JSON file used to persist the per-contract cursor map. Loaded on startup and rewritten after each poll cycle. When unset, cursors start at Horizon's `now` and are not persisted. A missing or unparsable file falls back to `now`. Cursors are keyed `<network>:<contract_id>`; a file written by an older version (keyed by bare contract ID) is migrated automatically, except for a contract ID watched on several networks, which starts from `now`. Relative paths resolve against the directory of the config file that declares them, not the working directory. See [Cursor file locking and state](#cursor-file-locking-and-state). |
+| `state_file`                  | string (path)   | no       | unset   | JSON file used to persist runtime state that is not a cursor: per-rule cooldowns, `NoActivity` incident state and `Rate` windows. Loaded on startup and rewritten after each poll cycle. When unset, this state is kept in memory and resets on restart. Relative paths resolve against the directory of the config file that declares them, not the working directory. Supports [environment interpolation](#environment-variable-interpolation). See [State file](#state-file). |
+| `defaults`                    | table           | no       | unset   | Contract-level defaults applied to every `[[contracts]]` entry (see [Contract defaults](#contract-defaults)). |
 | `concurrency`                 | usize           | no       | `8`     | Maximum number of contracts polled concurrently by `txwatch watch --once`. Must be 1–256 (`DEFAULT_CONCURRENCY = 8`, `MAX_CONCURRENCY = 256` in `txwatch-config`). `txwatch watch` polls every contract in its own task and ignores this setting. |
 | `http_pool_max_idle_per_host` | usize           | no       | `10`    | Maximum idle connections kept per host in the HTTP pool. Must be 1–100. Lower values use less memory; higher values help with many contracts. |
 | `http_tcp_keepalive_secs`     | u64             | no       | `30`    | TCP keepalive interval (seconds) for pooled HTTP connections. Must be ≤ 7200; `0` disables keepalive. |
@@ -65,6 +66,26 @@ credentials redacted) for inline destinations, or the destination name for desti
 
 Unknown top-level keys are rejected.
 
+### Path resolution
+
+Relative `cursor_file` and `state_file` paths resolve against the directory of the config file that declares
+them, exactly like `template_file`, certificates and `include` patterns — not against the process's working
+directory. Starting TxWatch from a different directory therefore keeps using the same state file instead of
+creating a second, empty one. Absolute paths are used as is.
+
+If a file exists at the old location (the same relative path resolved against the working directory) and the
+resolved path does not exist, TxWatch logs a warning naming both paths so the stale file can be moved.
+
+### Contract defaults
+
+The optional `[defaults]` table sets contract-level fields once for every `[[contracts]]` entry. Any field
+accepted by a `[[contracts]]` entry may appear in `[defaults]`; a contract's own value always wins.
+
+```toml
+[defaults]
+network     = "testnet"
+webhook_url = "https://hooks.example.com/txwatch"
+webhook_format = "slack"
 ### Named destinations
 
 A destination that is shared by several contracts — a Slack channel with custom headers and filters, say — can
@@ -85,6 +106,17 @@ routing_key = "${PAGERDUTY_ROUTING_KEY}"
 [[contracts]]
 label       = "Treasury"
 contract_id = "CAAA..."
+  [[contracts.rules]]
+  type = "TransactionFailed"
+```
+
+List-valued fields (`rules`, `webhooks`) are **replaced**, not appended: a contract that sets `rules` uses
+only its own rules, and one that omits `rules` inherits the defaults' rules. The same applies to `webhooks`.
+Scalar fields are inherited when the contract does not set them. Defaults are applied after `include` files
+are merged, so they apply to contracts from included files as well; a `[defaults]` block in an included file
+is merged like any other scalar field (the including file wins).
+
+`txwatch validate` prints each contract's effective values after defaults are applied.
 network     = "mainnet"
 destinations = ["slack_ops", "pagerduty"]
 
@@ -112,7 +144,6 @@ destination that no contract or rule references (an unused destination is a warn
 destination name is used as the `destination` label in metrics such as
 `txwatch_webhook_destination_unhealthy{contract="<label>",destination="<name>"}`; inline destinations keep
 using their URL as the label.
-=======
 
 ### State file
 
@@ -210,10 +241,14 @@ Each entry defines one watched Soroban contract. At least one entry is required.
 | `enabled`        | bool            | no       | Default `true`. Set `false` to pause monitoring this contract without removing it. Shown as `(disabled)` in `txwatch validate`. |
 | `webhook_url`    | string          | see below | `http://` or `https://` URL with a host that receives alerts. Shorthand for one destination, described by the `webhook_*` fields below. Required unless `webhooks` has at least one entry. Supports [environment interpolation](#environment-variable-interpolation). |
 | `poll_interval_seconds` | u64      | no       | Polls this contract at its own interval instead of the top-level `poll_interval_seconds`. Same bounds (5–3600). Contracts are scheduled independently; `txwatch validate` prints each contract's effective interval. |
+| `webhook_secret` | string          | no       | When set, every webhook POST carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` **and** the raw secret in `X-TxWatch-Secret`. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`); an unset variable is a startup error. Mutually exclusive with `webhook_secret_file`. |
+| `webhook_secret_file` | string (path) | no       | Path to a file holding the webhook secret, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `webhook_secret`. |
+| `webhook_format` | string          | no       | Body shape for `webhook_url`: `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). |
 | `webhook_secret` | string          | no       | When set, every webhook POST carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` **and** the raw secret in `X-TxWatch-Secret`. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`); an unset variable is a startup error. |
 | `webhook_format` | string          | no       | Body shape for `webhook_url`: `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). `webhook_format = "template"` requires `webhook_template` or `webhook_template_file`. |
 | `webhook_headers` | table          | no       | Extra HTTP headers for `webhook_url`, e.g. `{ "Authorization" = "Bearer ${TOKEN}" }`. See [Custom headers](#custom-headers). |
-| `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. |
+| `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. Mutually exclusive with `webhook_routing_key_file`. |
+| `webhook_routing_key_file` | string (path) | no   | Path to a file holding the PagerDuty routing key, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `webhook_routing_key`. |
 | `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file`, `content_type` (only with `format = "template"`) and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
 | `destinations`   | array of strings | no      | Names of top-level `[destinations.<name>]` tables to deliver this contract's alerts to. See [Named destinations](#named-destinations). |
 | `webhook_url`    | string          | yes      | `http://` or `https://` URL with a host that receives the alert JSON. Supports [environment interpolation](#environment-variable-interpolation). |
@@ -293,10 +328,12 @@ PagerDuty only for critical alerts while Slack gets everything:
 | Field          | Type             | Required | Description |
 |----------------|------------------|----------|-------------|
 | `url`          | string           | yes      | `http://` or `https://` URL with a host that receives alerts. Supports [environment interpolation](#environment-variable-interpolation). |
-| `secret`       | string           | no       | When set, every POST to this destination carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` and the raw secret in `X-TxWatch-Secret`. Supports interpolation. |
+| `secret`       | string           | no       | When set, every POST to this destination carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` and the raw secret in `X-TxWatch-Secret`. Supports interpolation. Mutually exclusive with `secret_file`. |
+| `secret_file`  | string (path)    | no       | Path to a file holding the destination's secret, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `secret`. |
 | `format`       | string           | no       | `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). |
 | `headers`      | table            | no       | Extra HTTP headers for this destination. See [Custom headers](#custom-headers). |
-| `routing_key`  | string           | no       | PagerDuty integration key; required when `format = "pagerduty"`, rejected otherwise. Supports interpolation. |
+| `routing_key`  | string           | no       | PagerDuty integration key; required when `format = "pagerduty"`, rejected otherwise. Supports interpolation. Mutually exclusive with `routing_key_file`. |
+| `routing_key_file` | string (path) | no       | Path to a file holding the PagerDuty routing key, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `routing_key`. |
 | `template`     | string           | no       | Inline body template used when `format = "template"`. Mutually exclusive with `template_file`. |
 | `template_file`| string (path)    | no       | Path to a body template file read at config load, used when `format = "template"`. Mutually exclusive with `template`. Supports interpolation. |
 | `client_cert`  | string (path)    | no       | PEM client certificate for mutual TLS. Must be set together with `client_key`; the URL must be `https`. Supports interpolation. |
@@ -541,9 +578,12 @@ network = { horizon_url = "http://localhost:8000", passphrase = "Standalone Netw
 | `explorer_url` | no       | Explorer base URL; alert `explorer_link` becomes `<explorer_url>/tx/<hash>`. Without it, `explorer_link` is the transaction's Horizon URL. |
 | `passphrase`   | no       | Network passphrase, for reference. |
 | `rpc_url`      | no       | Soroban RPC URL used for `EventEmitted` rules (e.g. `http://localhost:8000/rpc` for quickstart). |
+| `name`         | no       | Optional network name reported in alert payloads, logs and metric labels instead of `"custom"`. Must be unique across the config and must not shadow a built-in network (`mainnet`, `testnet`, `futurenet`). |
 
-Alert payloads and logs report such contracts with `network = "custom"`. See `docker-compose.local.yml` and
-`config/local.toml` for a ready-made quickstart + TxWatch setup.
+Alert payloads and logs report such contracts with `network = "custom"` unless `name` is set, in which case
+`name` is used. The name is used in payloads, logs and metric labels only; cursor keys always use
+`<network>:<contract_id>` with the built-in or `custom` identifier so renaming a network does not orphan
+cursors. See `docker-compose.local.yml` and `config/local.toml` for a ready-made quickstart + TxWatch setup.
 
 ## `[[contracts.rules]]`
 
@@ -554,6 +594,9 @@ Every rule entry supports these optional fields:
 | Field            | Type   | Default | Description |
 |------------------|--------|---------|-------------|
 | `enabled`        | bool   | `true`  | Set `false` to silence a rule without removing it. Shown as `(disabled)` in `txwatch validate`. |
+| `webhook_url`    | string | unset   | Override the contract-level `webhook_url` for this rule only. |
+| `webhook_secret` | string | unset   | Override the contract-level `webhook_secret` for this rule only. |
+| `webhook_secret_file` | string (path) | unset | Override the contract-level `webhook_secret_file` for this rule only. |
 | `webhook_url`    | string | unset   | Override the URL of every destination this rule delivers to (including named destinations) for this rule only. |
 | `webhook_secret` | string | unset   | Override the secret of every destination this rule delivers to (including named destinations) for this rule only. |
 | `destinations`   | array of strings | unset | Names of top-level `[destinations.<name>]` tables to deliver this rule's alerts to, replacing the contract's `destinations` list for this rule. |
@@ -1047,12 +1090,20 @@ digits and `_` and must not start with a digit.
 These fields may reference environment variables anywhere in the value, so secrets
 such as webhook tokens stay out of the config file:
 
-- `webhook_url`, `webhook_secret`
-- `webhooks[].url`, `webhooks[].secret`
-- rule-level `webhook_url`, `webhook_secret` (inside `All`, `Any`, `Not` nested entries)
+- `webhook_url`, `webhook_secret`, `webhook_secret_file`
+- `webhooks[].url`, `webhooks[].secret`, `webhooks[].secret_file`
+- `webhook_routing_key`, `webhook_routing_key_file`
+- `webhooks[].routing_key`, `webhooks[].routing_key_file`
+- rule-level `webhook_url`, `webhook_secret`, `webhook_secret_file` (inside `All`, `Any`, `Not` nested entries)
 - `soroban_rpc_url`
 - custom network `horizon_url`, `explorer_url`, `passphrase`, `rpc_url`
-- `cursor_file`
+- `cursor_file`, `state_file`
+
+Secrets may also be read from files with `webhook_secret_file`, `webhook_routing_key_file`,
+`webhooks[].secret_file` and `webhooks[].routing_key_file` (and the rule-level `webhook_secret_file`).
+Each file is read at config load and again on `SIGHUP` reload; one trailing newline is trimmed and an empty
+file is rejected. Relative paths resolve against the config file's directory. File contents are never
+included in error messages.
 
 | Syntax              | Result |
 |---------------------|--------|
@@ -1090,11 +1141,12 @@ cargo test -p txwatch-config --test docs_tables     # fails if the committed tab
 ```
 
 `gen-config-docs` walks the schema's `properties` (including `$defs` for `WatchedContract`,
-`WebhookDestination` and `RuleConfig`), reads each property's `description`, `type` and `default`, and
-rewrites the regions between the `<!-- BEGIN GENERATED: <table> -->` and `<!-- END GENERATED: <table> -->`
-markers in this document. The `docs_tables` test regenerates the tables in memory and compares them with
-the committed file, so a schema change without a regenerated document fails CI. Edit the schema (and the
-Rust doc comments it is derived from), then run `gen-config-docs`; do not edit the generated tables by hand.
+`WebhookDestination`, `RuleConfig`, `ContractDefaults` and `CustomNetwork`), reads each property's
+`description`, `type` and `default`, and rewrites the regions between the
+`<!-- BEGIN GENERATED: <table> -->` and `<!-- END GENERATED: <table> -->` markers in this document. The
+`docs_tables` test regenerates the tables in memory and compares them with the committed file, so a schema
+change without a regenerated document fails CI. Edit the schema (and the Rust doc comments it is derived
+from), then run `gen-config-docs`; do not edit the generated tables by hand.
 
 ## Full example
 
