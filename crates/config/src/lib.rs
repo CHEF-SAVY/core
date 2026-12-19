@@ -1251,6 +1251,7 @@ impl AlertRule {
             AlertRule::HighFee {
                 threshold_stroops,
                 threshold_xlm,
+                ..
             } => {
                 if let Some(xlm) = threshold_xlm {
                     format!("HighFee(>={} XLM)", xlm)
@@ -1961,11 +1962,11 @@ impl WebhookDestination {
                     problems.push(format!("{} {}", field("content_type"), problem));
                 }
             }
-            (WebhookFormat::Template, None) => {}
             (_, Some(_)) => problems.push(format!(
                 "{} is only used when format is \"template\"",
                 field("content_type")
             )),
+            (_, None) => {}
         }
         if self.client_cert.is_some() != self.client_key.is_some() {
             problems.push(format!(
@@ -2107,7 +2108,7 @@ fn check_template_renders(template: &str) -> std::result::Result<(), String> {
         .map_err(|e| format!("is invalid: {}", e))?;
     for rule_type in SYNTHETIC_RULE_TYPES {
         let payload = synthetic_payload(rule_type);
-        tmpl.render(&payload)
+        tmpl.render(minijinja::Value::from(minijinja::value::Serde(&payload)))
             .map_err(|e| format!("fails to render for {} alerts: {}", rule_type, e))?;
     }
     Ok(())
@@ -2225,6 +2226,28 @@ impl fmt::Display for ContractIdError {
 }
 
 impl std::error::Error for ContractIdError {}
+
+/// Decodes unpadded StrKey base32 (`A–Z2–7`). Returns `None` on any character
+/// outside that alphabet.
+fn decode_base32(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 5 / 8);
+    let mut buffer: u32 = 0;
+    let mut bits = 0;
+    for c in input.chars() {
+        let value = match c {
+            'A'..='Z' => c as u32 - 'A' as u32,
+            '2'..='7' => c as u32 - '2' as u32 + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+        }
+    }
+    Some(out)
+}
 
 /// CRC16-XModem (poly 0x1021, init 0), as used by StrKey.
 fn crc16_xmodem(data: &[u8]) -> u16 {
@@ -2584,6 +2607,15 @@ pub struct AppConfig {
     #[serde(skip)]
     #[schemars(skip)]
     pub contract_files: std::collections::HashMap<String, PathBuf>,
+}
+
+impl AppConfig {
+    /// The file the persisted state document lives in: `state_file`, falling
+    /// back to `cursor_file` (#440). Loading, saving, the writer task and the
+    /// instance lock all go through this one helper so they cannot disagree.
+    pub fn state_path(&self) -> Option<&str> {
+        self.state_file.as_deref().or(self.cursor_file.as_deref())
+    }
 }
 
 impl Default for AppConfig {
@@ -5481,6 +5513,9 @@ mod tests {
         let err = c.validate().unwrap_err().to_string();
         assert!(err.contains("webhooks[0].client_cert"), "got: {}", err);
         assert!(err.contains("webhooks[0].client_key"), "got: {}", err);
+    }
+
+    #[test]
     fn content_type_is_optional_and_only_valid_with_template_format() {
         let mut destination = WebhookDestination {
             url: "https://example.com/hook".into(),
@@ -6199,6 +6234,8 @@ mod tests {
         let empty: Vec<_> = cfg.empty_include_globs().collect();
         assert_eq!(empty.len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
     // ── Rule type aliases and labels (#367, #368) ───────────────────────────
 
     /// `(PascalCase, snake_case, extra TOML body)` for every `AlertRule` variant.

@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use futures::future::join_all;
 use reqwest::{Client, StatusCode};
@@ -107,7 +107,8 @@ impl NetworkArg {
 enum Command {
     /// Start the polling engine (watches all contracts in the config)
     ///
-    /// With --once, exit codes: 0 = every poll and webhook delivery succeeded, 1 = otherwise
+    /// With --once, exit codes: 0 = every poll and webhook delivery succeeded (and, with
+    /// --fail-on-skipped, no transaction was skipped), 1 = otherwise
     Watch {
         /// Do not actually send webhooks; only log matched rules
         #[arg(long)]
@@ -120,6 +121,11 @@ enum Command {
         /// Run a single poll cycle, deliver alerts, save cursors and exit
         #[arg(long)]
         once: bool,
+
+        /// With --once, also exit non-zero when any transaction was skipped
+        /// because its enrichment failed (strict CI usage)
+        #[arg(long, requires = "once")]
+        fail_on_skipped: bool,
 
         /// Reload configuration when the config file or included files change
         #[arg(long, env = "TXWATCH_WATCH_CONFIG")]
@@ -307,6 +313,11 @@ enum Command {
     Cursors {
         #[command(subcommand)]
         action: CursorsAction,
+
+        /// Proceed even if another TxWatch instance holds the state lock.
+        /// Edits made while `watch` is running may be overwritten by it.
+        #[arg(long, global = true)]
+        force: bool,
     },
 
     /// Remove saved cursor entries for contracts that are no longer configured
@@ -849,9 +860,11 @@ async fn main() -> Result<()> {
             let contract = find_contract_by_label(&cfg, contract)?;
             let client = build_client().context("failed to build HTTP client")?;
 
-            let payloads = txwatch_poller::replay_transaction(&client, &contract, &tx).await?;
+            // #379: single call. Previously the stale three-argument call was
+            // left in place, which (a) didn't compile against the four-argument
+            // signature and (b) would have hit Horizon twice per replay.
             let payloads =
-                txwatch_poller::replay_transaction(&client, &contract, tx, force).await?;
+                txwatch_poller::replay_transaction(&client, &contract, &tx, force).await?;
             println!(
                 "{} rule(s) matched transaction {} for '{}'",
                 payloads.len(),
@@ -877,18 +890,16 @@ async fn main() -> Result<()> {
             }
         }
 
-        Command::Cursors { action } => {
+        Command::Cursors { ref action, force } => {
             let cfg = load_config(&cli)?;
             let cursor_file = cfg.cursor_file.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("cursor_file is not set in the config; no cursors to manage")
             })?;
-            let lock_path = format!("{}.lock", cursor_file);
-            if std::path::Path::new(&lock_path).exists() {
-                return Err(anyhow::anyhow!(
-                    "A TxWatch instance is running (lock file '{}' exists). Stop it before editing cursors.",
-                    lock_path
-                ));
-            }
+            // #442: check by trying to take the same lock `watch` holds, not by
+            // whether the lock file exists. The OS releases the lock when its
+            // owner dies, so a file left behind by a crash never blocks this.
+            // Holding the lock for the edit also stops `watch` starting midway.
+            let _state_lock = cursors_state_lock(cfg.state_path(), force)?;
             let cursor_path = std::path::Path::new(cursor_file);
             let mut cursors: std::collections::BTreeMap<String, String> = if cursor_path.exists() {
                 let raw = fs::read_to_string(cursor_path)
@@ -930,15 +941,41 @@ async fn main() -> Result<()> {
                 }
                 CursorsAction::Set { contract: contract_label, cursor, ledger } => {
                     let contract = cfg.contracts.iter()
-                        .find(|c| c.label == contract_label)
+                        .find(|c| c.label == *contract_label)
                         .ok_or_else(|| anyhow::anyhow!("configured contract '{}' not found", contract_label))?;
                     let key = txwatch_config::cursor_key(&contract.network, &contract.contract_id);
                     let new_cursor = if let Some(cur) = cursor {
-                        cur
+                        cur.clone()
                     } else if let Some(ledger_seq) = ledger {
-                        // Horizon uses paging tokens, but a ledger sequence can be used as a starting point.
-                        // We store it with a prefix so the poller knows to resolve it.
-                        format!("{}", ledger_seq)
+                        // Convert ledger sequence to a Horizon TOID paging token: ledger << 32.
+                        let client = build_client().context("failed to build HTTP client")?;
+                        let horizon_base = contract.network.horizon_base_url();
+                        let root_url = format!("{}/", horizon_base.trim_end_matches('/'));
+                        let root: serde_json::Value = client
+                            .get(&root_url)
+                            .send()
+                            .await
+                            .context("failed to fetch Horizon root")?
+                            .error_for_status()
+                            .context("Horizon root request failed")?
+                            .json()
+                            .await
+                            .context("failed to parse Horizon root JSON")?;
+                        let elder = root["history_elder_ledger"]
+                            .as_u64()
+                            .ok_or_else(|| anyhow::anyhow!("Horizon root missing history_elder_ledger"))?;
+                        let latest = root["history_latest_ledger"]
+                            .as_u64()
+                            .ok_or_else(|| anyhow::anyhow!("Horizon root missing history_latest_ledger"))?;
+                        if *ledger_seq < elder || *ledger_seq > latest {
+                            return Err(anyhow::anyhow!(
+                                "ledger {} is outside Horizon history range {}..={}",
+                                ledger_seq,
+                                elder,
+                                latest
+                            ));
+                        }
+                        ledger_to_toid_paging_token(*ledger_seq)
                     } else {
                         return Err(anyhow::anyhow!("--cursor or --ledger is required"));
                     };
@@ -954,7 +991,7 @@ async fn main() -> Result<()> {
                 CursorsAction::Reset { contract: contract_label } => {
                     if let Some(label) = contract_label {
                         let contract = cfg.contracts.iter()
-                            .find(|c| c.label == label)
+                            .find(|c| c.label == *label)
                             .ok_or_else(|| anyhow::anyhow!("configured contract '{}' not found", label))?;
                         let key = txwatch_config::cursor_key(&contract.network, &contract.contract_id);
                         cursors.remove(&key);
@@ -1023,6 +1060,7 @@ async fn main() -> Result<()> {
         Command::Watch {
             dry_run,
             once,
+            fail_on_skipped,
             watch_config,
             concurrency,
             #[cfg(feature = "metrics")]
@@ -1051,6 +1089,8 @@ async fn main() -> Result<()> {
                     alerts = report.alerts,
                     poll_failures = report.poll_failures,
                     webhook_failures = report.webhook_failures,
+                    skipped = report.skipped,
+                    suppressed = report.suppressed,
                     "poll cycle finished"
                 );
                 if !report.is_success() {
@@ -1058,6 +1098,14 @@ async fn main() -> Result<()> {
                         "poll cycle had {} failed contract poll(s) and {} failed webhook delivery(ies)",
                         report.poll_failures,
                         report.webhook_failures
+                    ));
+                }
+                // #433: a run whose transactions all failed enrichment must not
+                // look clean to strict CI.
+                if fail_on_skipped && report.skipped > 0 {
+                    return Err(anyhow::anyhow!(
+                        "poll cycle skipped {} transaction(s) whose enrichment failed (--fail-on-skipped)",
+                        report.skipped
                     ));
                 }
                 return Ok(());
@@ -1556,8 +1604,7 @@ fn spawn_config_watcher(
 fn watched_config_files(path: &Path) -> Vec<PathBuf> {
     let mut files = vec![path.to_path_buf()];
     if let Ok(cfg) = AppConfig::from_file(path) {
-        for included in cfg.loaded_files() {
-            let included = PathBuf::from(included);
+        for included in cfg.loaded_files {
             if !files.contains(&included) {
                 files.push(included);
             }
@@ -1612,46 +1659,53 @@ fn reload_config(path: &Path, horizon_url: Option<&str>) -> Option<AppConfig> {
     }
 }
 
-/// Remove cursor entries whose `<network>:<contract_id>` key matches no
-/// configured contract. Returns the removed keys. When `dry_run` is set the
-/// file is left untouched.
+/// Remove cursor entries whose cursor key matches no configured contract.
+/// Returns the removed keys. When `dry_run` is set the file is left untouched.
 fn prune_cursors(path: &str, cfg: &AppConfig, dry_run: bool) -> Result<Vec<String>> {
+    use txwatch_poller::StateDocument;
+    
     let path = Path::new(path);
     if !path.exists() {
         return Ok(Vec::new());
     }
+    
+    // Issue #447: load through persistence::load_state to handle new format
     let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read cursor file '{}'", path.display()))?;
-    let mut cursors: std::collections::BTreeMap<String, String> = if raw.trim().is_empty() {
-        std::collections::BTreeMap::new()
+        .with_context(|| format!("failed to read state file '{}'", path.display()))?;
+    let mut doc: StateDocument = if raw.trim().is_empty() {
+        StateDocument::default()
     } else {
-        serde_json::from_str(&raw)
-            .with_context(|| format!("failed to parse cursor file '{}'", path.display()))?
+        // Try new format first, then legacy flat cursor map
+        if let Ok(d) = serde_json::from_str::<StateDocument>(&raw) {
+            d
+        } else if let Ok(cursors) = serde_json::from_str::<std::collections::HashMap<String, String>>(&raw) {
+            StateDocument::from_cursors(cursors)
+        } else {
+            bail!("failed to parse state file '{}'", path.display());
+        }
     };
 
     let configured: std::collections::HashSet<String> = cfg
         .contracts
         .iter()
-        .map(|c| format!("{}:{}", c.network.as_str(), c.contract_id))
+        .map(|c| c.cursor_key())
         .collect();
 
-    let stale: Vec<String> = cursors
+    let stale: Vec<String> = doc.cursors
         .keys()
         .filter(|key| !configured.contains(*key))
         .cloned()
         .collect();
 
+    // Issue #447: preserve cooldowns and no_activity when pruning cursors
     if !dry_run && !stale.is_empty() {
         for key in &stale {
-            cursors.remove(key);
+            doc.cursors.remove(key);
+            doc.cooldowns.remove(key);
+            doc.no_activity.remove(key);
         }
-        let serialized = serde_json::to_string_pretty(&cursors)?;
-        // Write to a sibling temp file and rename so a crash can't truncate it.
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, serialized)
-            .with_context(|| format!("failed to write '{}'", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .with_context(|| format!("failed to replace '{}'", path.display()))?;
+        // Issue #447: write through the same atomic path as the poller
+        txwatch_poller::write_state_blocking(path, &doc)?;
     }
 
     Ok(stale)
@@ -1716,6 +1770,12 @@ fn find_contract_by_label(
         })
 }
 
+/// Horizon paging token (TOID) for the first operation of `ledger`: the
+/// ledger sequence occupies the high 32 bits.
+fn ledger_to_toid_paging_token(ledger: u64) -> String {
+    (ledger << 32).to_string()
+}
+
 /// Validate a `--horizon-url` / `--explorer-url` value: it must be an absolute
 /// http(s) URL. Trailing slashes are trimmed so the stored value is canonical.
 fn parse_horizon_url(value: &str) -> Result<String, String> {
@@ -1748,7 +1808,7 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
                         map.insert("enabled".to_string(), serde_json::json!(entry.enabled));
                         map.insert(
                             "severity".to_string(),
-                            serde_json::to_value(entry.severity)
+                            serde_json::to_value(&entry.severity)
                                 .unwrap_or(serde_json::Value::Null),
                         );
                         map.insert(
@@ -1801,11 +1861,12 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
                 "matched_files": m.files.len(),
             })
         })
+        .collect();
     // #481: include every effective top-level setting and the loaded files.
     let loaded_files: Vec<String> = cfg
-        .loaded_files()
-        .into_iter()
-        .map(str::to_string)
+        .loaded_files
+        .iter()
+        .map(|p| p.display().to_string())
         .collect();
     serde_json::json!({
         "valid": true,
@@ -1884,12 +1945,12 @@ fn webhook_format_names() -> Vec<&'static str> {
         WebhookFormat::Txwatch,
         WebhookFormat::Slack,
         WebhookFormat::Discord,
-        WebhookFormat::PagerDuty,
+        WebhookFormat::Pagerduty,
         WebhookFormat::Teams,
         WebhookFormat::Template,
     ]
     .into_iter()
-    .map(WebhookFormat::as_str)
+    .map(|format| format.as_str())
     .collect()
 }
 
@@ -1993,9 +2054,13 @@ async fn check_webhook(
 ) -> Result<WebhookCheck> {
     let probe = destination_client(client, destination)?;
     if mode == WebhookCheckMode::Post {
-        let payload = serde_json::json!({ "test": true });
-        let result = send_to_destination_simple(&probe, destination, &payload).await?;
-        return Ok(WebhookCheck::from_status(result.final_status));
+        // A real `test: true` alert through the destination's own format,
+        // headers and secret, so the check exercises what delivery will send.
+        let result = txwatch_notifier::send_test_to_destination(&probe, destination, "validate")
+            .await?;
+        let status = StatusCode::from_u16(result.final_status)
+            .context("webhook returned an invalid HTTP status")?;
+        return Ok(WebhookCheck::from_status(status));
     }
 
     let mut request = probe.head(&destination.url);
@@ -2104,9 +2169,11 @@ async fn check_horizon_contract(
         .network
         .soroban_rpc_url()
         .map(str::to_owned)
-        .or_else(|| contract.soroban_rpc_url_override.clone());
+        .or_else(|| contract.soroban_rpc_url.clone());
     let Some(rpc_url) = rpc_url else {
         return HorizonCheck {
+            contract: contract.label.clone(),
+            contract_id: contract.contract_id.clone(),
             network: contract.network.as_str().into(),
             status: "unsupported",
             latest_ledger,
@@ -2222,22 +2289,12 @@ fn contract_instance_ledger_key(contract_id: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Decode a `C…` strkey contract address into its 32 raw bytes. Falls back to
-/// the raw bytes of the string if it is not a valid strkey.
+/// Decode a `C…` strkey contract address (base32, version byte and CRC16
+/// checked) into its 32 raw bytes. Contract IDs are validated at config load,
+/// so an undecodable one yields zeroes and the existence probe reports it as
+/// not found.
 fn strkey_to_raw(contract_id: &str) -> [u8; 32] {
-    use base64::Engine;
-    let mut out = [0u8; 32];
-    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(contract_id) {
-        // 1 version byte + 32 payload bytes + 2 CRC bytes.
-        if decoded.len() == 35 {
-            out.copy_from_slice(&decoded[1..33]);
-            return out;
-        }
-    }
-    let bytes = contract_id.as_bytes();
-    let len = bytes.len().min(32);
-    out[..len].copy_from_slice(&bytes[..len]);
-    out
+    txwatch_config::validate_contract_id(contract_id).unwrap_or([0u8; 32])
 }
 // ── Tracing initialisation ────────────────────────────────────────────────────
 
@@ -2257,5 +2314,68 @@ fn init_tracing(format: LogFormat) {
             .with_current_span(true)
             .with_span_list(true)
             .init(),
+    }
+}
+
+/// Take the state lock for `txwatch cursors` (#442). A lock held by a running
+/// instance is an error naming its PID, unless `force` is set, in which case
+/// the command warns and proceeds without the lock.
+fn cursors_state_lock(
+    state_path: Option<&str>,
+    force: bool,
+) -> anyhow::Result<Option<txwatch_poller::StateLock>> {
+    match txwatch_poller::acquire_state_lock(state_path) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(err) => match err.downcast_ref::<txwatch_poller::StateLockHeld>() {
+            Some(held) if force => {
+                eprintln!("warning: {held}; continuing because --force was given");
+                Ok(None)
+            }
+            Some(held) => Err(anyhow::anyhow!(
+                "{held}. Stop it before editing cursors, or pass --force."
+            )),
+            None => Err(err),
+        },
+    }
+}
+
+#[cfg(test)]
+mod cursors_lock_tests {
+    use super::cursors_state_lock;
+
+    fn temp_state(name: &str) -> String {
+        let path =
+            std::env::temp_dir().join(format!("txwatch_cli_{}_{}.json", name, std::process::id()));
+        let _ = std::fs::remove_file(txwatch_poller::state_lock_path(path.to_str().unwrap()));
+        path.display().to_string()
+    }
+
+    /// #442: a running instance blocks `txwatch cursors`, naming the lock.
+    #[test]
+    fn held_lock_blocks_cursors_without_force() {
+        let state = temp_state("held");
+        let _running = txwatch_poller::acquire_state_lock(Some(&state)).unwrap();
+        let err = cursors_state_lock(Some(&state), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("holds the state lock"), "{err}");
+        assert!(err.contains("--force"), "{err}");
+    }
+
+    /// #442: `--force` is the escape hatch.
+    #[test]
+    fn force_proceeds_while_the_lock_is_held() {
+        let state = temp_state("force");
+        let _running = txwatch_poller::acquire_state_lock(Some(&state)).unwrap();
+        assert!(cursors_state_lock(Some(&state), true).unwrap().is_none());
+    }
+
+    /// #442: a lock file left behind by a crash (no live owner) never blocks.
+    #[test]
+    fn stale_lock_file_does_not_block_cursors() {
+        let state = temp_state("stale");
+        std::fs::write(txwatch_poller::state_lock_path(&state), "424242\n").unwrap();
+        let lock = cursors_state_lock(Some(&state), false).unwrap();
+        assert!(lock.is_some_and(|l| l.is_held()));
     }
 }

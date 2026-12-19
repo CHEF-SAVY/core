@@ -15,7 +15,7 @@ use serde::Deserialize;
 #[cfg(test)]
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
@@ -29,14 +29,14 @@ use txwatch_rules::{
 pub mod db_snapshot;
 pub use db_snapshot::{PostgresSnapshotRoutine, SnapshotMetadata};
 pub mod event_stream;
-pub use event_stream::{EventFilter, GetEventsParams, SorobanEvent, SorobanEventStreamer};
+pub use event_stream::{EventFilter, GetEventsParams, SorobanEvent};
 pub mod persistence;
 pub use persistence::{
-    acquire_state_lock, load_state, save_state, spawn_state_writer, StateDocument, StateHandle,
-    StateWriter,
+    acquire_state_lock, load_state, save_state, spawn_state_writer, state_lock_path, state_path,
+    write_state_blocking, StateDocument, StateHandle, StateLock, StateLockHeld, StateWriter,
 };
 mod poll_health;
-use poll_health::{jitter_percent_from_env, poll_ticker, start_offset, PollHealth};
+use poll_health::{jitter_percent_from_env, jittered, poll_ticker, start_offset, PollHealth};
 
 /// Helper to compute jittered backoff delay for an attempt number.
 pub fn backoff_delay(attempt: u32) -> Duration {
@@ -358,23 +358,34 @@ pub async fn run_with_reload(
 ) -> Result<()> {
     // `build_poll_client` applies `http_tcp_keepalive_secs` itself.
     let client = build_poll_client(&cfg)?;
-    // Issue #279: take an exclusive advisory lock on `<cursor_file>.lock` so a
+    // Issue #279 / #441: take an exclusive OS lock on `<state path>.lock` so a
     // second instance pointed at the same file fails fast instead of silently
-    // overwriting our cursors. The guard lives for the whole process.
-    let _state_lock = acquire_state_lock(cfg.cursor_file.as_deref())?;
+    // overwriting our state. The guard lives for the whole run.
+    // Issue #440: the lock, loader and writer all use `AppConfig::state_path`.
+    let _state_lock = acquire_state_lock(cfg.state_path())?;
     // Issue #281: load the versioned state document (cursors, cooldowns and
     // NoActivity states), migrating a legacy cursor-only file if needed.
     // Issue #375: this is the single source of truth for start-up state.
     let loaded = load_start_state(&cfg);
     // Shared so each contract's task can persist the whole cursor map after a
-    // cycle that advanced its own cursor.
+    // cycle that advanced its own cursor. Legacy contract-ID keys are migrated
+    // and every configured contract gets an entry.
     let cursors = Arc::new(Mutex::new(loaded.cursors.clone()));
-    // Issue #278: a single coalescing writer task owns the fsync path, so no
-    // poll task blocks a worker on synchronous disk I/O.
-    let state_writer = spawn_state_writer(cfg.cursor_file.as_deref());
-    let state_handle = state_writer.handle();
     let cooldown_state = Arc::new(Mutex::new(loaded.cooldowns.clone()));
     let no_activity_state = Arc::new(Mutex::new(loaded.no_activity.clone()));
+    // Issue #278: a single coalescing writer task owns the fsync path, so no
+    // poll task blocks a worker on synchronous disk I/O.
+    // Issue #439: seed it with the loaded document so its first write does not
+    // drop every other contract's cursor.
+    let mut state_writer = spawn_state_writer(
+        state_path(&cfg),
+        StateDocument::from_parts(
+            lock(&cursors).clone(),
+            loaded.cooldowns.clone(),
+            loaded.no_activity.clone(),
+        ),
+    );
+    let mut state_handle = state_writer.handle();
     // Issue #275: per-contract runtime state (cooldowns, poll state, health)
     // lives here, keyed by `cursor_key`, so it survives config reloads instead
     // of being recreated with every generation of polling tasks.
@@ -382,12 +393,11 @@ pub async fn run_with_reload(
         Arc::new(Mutex::new(HashMap::new()));
     // Issue #276: the persistence path is recomputed from the active config
     // each generation rather than captured once here.
-    let mut cursor_file = cfg.cursor_file.clone().map(PathBuf::from);
+    let mut state_file = state_path(&cfg).map(PathBuf::from);
 
     #[cfg(feature = "metrics")]
     {
         metrics::set_readiness_policy(cfg.readiness_policy);
-        metrics::register_build_info();
     }
     let summary_every = Duration::from_secs(60);
     let counters = Arc::new(Counters::default());
@@ -430,18 +440,18 @@ pub async fn run_with_reload(
         "TxWatch polling engine started"
     );
 
-    let fast_contracts = cfg
-        .contracts
-        .iter()
-        .filter(|c| c.enabled && c.effective_poll_interval(cfg.poll_interval_seconds) < 10)
-        .count();
-    if fast_contracts > 5 {
-        warn!(
-            poll_interval_seconds = cfg.poll_interval_seconds,
-            contracts = fast_contracts,
-            "polling interval is very short with many contracts — Horizon rate limits may apply; \
-             consider poll_interval_seconds >= 10"
-        );
+    // Issue #434: warn per Horizon host on the estimated request rate, naming
+    // the contracts whose own effective interval is short.
+    for load in horizon_poll_load(&cfg) {
+        if load.requests_per_second > HORIZON_RATE_WARN_RPS {
+            warn!(
+                horizon_host = %load.host,
+                estimated_requests_per_second = format!("{:.2}", load.requests_per_second),
+                fast_contracts = %load.fast_contracts.join(", "),
+                "estimated polling rate may exceed Horizon rate limits; \
+                 raise the poll interval of the listed contracts"
+            );
+        }
     }
 
     let counters_for_summary = Arc::clone(&counters);
@@ -494,30 +504,12 @@ pub async fn run_with_reload(
                 contract.network.as_str(),
                 interval.as_secs(),
             );
-            let key = contract.cursor_key();
-            // Issue #275: reuse the runtime state of a contract that is still
-            // configured with the same rules; only reset it when the rules
-            // actually changed (or the contract is new).
-            let state = {
-                let mut states = lock(&runtime_states);
-                match states.get(&key) {
-                    Some(existing) if existing.rules == contract.rules => existing.clone(),
-                    Some(_) => {
-                        info!(
-                            contract = %contract.label,
-                            "rules changed on reload — resetting cooldowns and poll state"
-                        );
-                        let fresh = ContractRuntimeState::new(contract);
-                        states.insert(key.clone(), fresh.clone());
-                        fresh
-                    }
-                    None => {
-                        let fresh = ContractRuntimeState::new(contract);
-                        states.insert(key.clone(), fresh.clone());
-                        fresh
-                    }
-                }
-            };
+            let state = select_runtime_state(
+                &mut lock(&runtime_states),
+                &lock(&cooldown_state),
+                &lock(&no_activity_state),
+                contract,
+            );
             tasks.spawn(poll_contract_forever(
                 client.clone(),
                 contract.clone(),
@@ -528,7 +520,7 @@ pub async fn run_with_reload(
                 stop_rx.clone(),
                 CursorPersistence {
                     cursors: Arc::clone(&cursors),
-                    path: cursor_file.clone(),
+                    path: state_file.clone(),
                     writer: state_handle.clone(),
                     cooldowns: Arc::clone(&cooldown_state),
                     no_activity: Arc::clone(&no_activity_state),
@@ -553,19 +545,18 @@ pub async fn run_with_reload(
                 Err(e) => error!(error = ?e, "contract polling task panicked"),
             }
         }
-        // Issue #5: flush once more on the way out, so a graceful shutdown
-        // persists cursors advanced since the last per-cycle write.
-        // Issue #375: write the whole state document, not a cursor-only map,
-        // so cooldowns and NoActivity state survive the restart as well.
-        let final_state = StateDocument::from_parts(
-            lock(&cursors).clone(),
-            lock(&cooldown_state).clone(),
-            lock(&no_activity_state).clone(),
-        );
-        if let Err(e) = save_state(&cfg, &final_state) {
-            error!(error = %e, "failed to flush state on shutdown");
-        }
-        // Issue #278: drain the coalescing writer so the final state is durable.
+        // Issue #5 / #438: flush once more on the way out, so a graceful
+        // shutdown or reload persists everything advanced since the last
+        // per-cycle write. The full document (cursors, cooldowns and NoActivity
+        // states of every contract) goes through the writer, so it is ordered
+        // after any pending per-cycle update and nothing is dropped.
+        state_handle.replace(full_state_document(
+            &lock(&cursors),
+            &lock(&runtime_states),
+            &cooldown_state,
+            &no_activity_state,
+        ));
+        // Issue #278: wait for the writer so the final state is durable.
         state_handle.flush().await;
 
         let Some(new_cfg) = new_cfg else { break };
@@ -588,18 +579,28 @@ pub async fn run_with_reload(
 
         // Issue #276: recompute the persistence path from the new config and
         // migrate the cursor file when the path changed.
-        let new_cursor_file = new_cfg.cursor_file.clone().map(PathBuf::from);
-        if new_cursor_file != cursor_file {
-            match (&cursor_file, &new_cursor_file) {
+        let new_state_file = state_path(&new_cfg).map(PathBuf::from);
+        if new_state_file != state_file {
+            // The writer owns one path; restart it on the new one, seeded with
+            // the full current state so nothing is lost in the move.
+            let doc = full_state_document(
+                &lock(&cursors),
+                &lock(&runtime_states),
+                &cooldown_state,
+                &no_activity_state,
+            );
+            state_writer.shutdown().await;
+            state_writer = spawn_state_writer(state_path(&new_cfg), doc.clone());
+            state_handle = state_writer.handle();
+            match (&state_file, &new_state_file) {
                 (Some(old), Some(new)) => {
                     warn!(
                         old_path = %old.display(),
                         new_path = %new.display(),
-                        "cursor_file changed on reload — migrating saved cursors"
+                        "cursor_file changed on reload — migrating saved state"
                     );
-                    if let Err(e) = write_cursor_file(new, &lock(&cursors)) {
-                        error!(error = %e, "failed to migrate cursors to the new cursor_file");
-                    }
+                    state_handle.replace(doc);
+                    state_handle.flush().await;
                 }
                 (Some(old), None) => warn!(
                     old_path = %old.display(),
@@ -611,7 +612,7 @@ pub async fn run_with_reload(
                 ),
                 (None, None) => {}
             }
-            cursor_file = new_cursor_file;
+            state_file = new_state_file;
         }
 
         counters
@@ -692,6 +693,150 @@ impl ContractRuntimeState {
             health: PollHealth::default(),
         }
     }
+
+    /// Fresh runtime state seeded from the persisted state document (issue
+    /// #281), used the first time this process polls the contract.
+    fn restored(
+        contract: &WatchedContract,
+        cooldowns: Option<CooldownTracker>,
+        no_activity: Option<&HashMap<String, NoActivityState>>,
+    ) -> Self {
+        let mut runtime = Self::new(contract);
+        if let Some(cooldowns) = cooldowns {
+            runtime.cooldowns = cooldowns;
+        }
+        if let Some(no_activity) = no_activity {
+            runtime.state.no_activity_states = no_activity_by_index(&contract.rules, no_activity);
+        }
+        runtime
+    }
+}
+
+/// Picks the runtime state a contract's polling task starts from and records
+/// it in `runtime_states` (issues #275, #436):
+/// - Same rules as the previous generation: the in-memory runtime state wins,
+///   since it is always at least as new as the state file.
+/// - Rules changed: reset. Persisted windows belong to the old rules.
+/// - First time this process sees the contract: restore cooldowns and
+///   NoActivity states from the state file (issue #281).
+fn select_runtime_state(
+    runtime_states: &mut HashMap<String, ContractRuntimeState>,
+    persisted_cooldowns: &HashMap<String, CooldownTracker>,
+    persisted_no_activity: &HashMap<String, HashMap<String, NoActivityState>>,
+    contract: &WatchedContract,
+) -> ContractRuntimeState {
+    let key = contract.cursor_key();
+    let selected = match runtime_states.get(&key) {
+        Some(existing) if existing.rules == contract.rules => return existing.clone(),
+        Some(_) => {
+            info!(
+                contract = %contract.label,
+                "rules changed on reload — resetting cooldowns and poll state"
+            );
+            ContractRuntimeState::new(contract)
+        }
+        None => ContractRuntimeState::restored(
+            contract,
+            persisted_cooldowns.get(&key).cloned(),
+            persisted_no_activity.get(&key),
+        ),
+    };
+    runtime_states.insert(key, selected.clone());
+    selected
+}
+
+/// NoActivity states are held per rule index while polling, but persisted
+/// keyed by stable rule identity so a reordered config does not move an open
+/// incident to a different rule.
+fn no_activity_by_rule(
+    rules: &[txwatch_config::RuleConfig],
+    states: &[NoActivityState],
+) -> HashMap<String, NoActivityState> {
+    rules
+        .iter()
+        .zip(states)
+        .map(|(rule, state)| (txwatch_rules::rule_identity(rule), state.clone()))
+        .collect()
+}
+
+/// Inverse of [`no_activity_by_rule`]: one entry per configured rule, in order.
+fn no_activity_by_index(
+    rules: &[txwatch_config::RuleConfig],
+    saved: &HashMap<String, NoActivityState>,
+) -> Vec<NoActivityState> {
+    rules
+        .iter()
+        .map(|rule| {
+            saved
+                .get(&txwatch_rules::rule_identity(rule))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Builds the complete state document from every contract's runtime state.
+///
+/// Contracts that have a runtime state contribute their live cooldowns and
+/// NoActivity states; contracts without one (e.g. removed from the config)
+/// keep whatever was last persisted, so nothing is dropped from disk.
+fn full_state_document(
+    cursors: &HashMap<String, String>,
+    runtime_states: &HashMap<String, ContractRuntimeState>,
+    persisted_cooldowns: &Mutex<HashMap<String, CooldownTracker>>,
+    persisted_no_activity: &Mutex<HashMap<String, HashMap<String, NoActivityState>>>,
+) -> StateDocument {
+    let mut cooldowns = lock(persisted_cooldowns).clone();
+    let mut no_activity = lock(persisted_no_activity).clone();
+    for (key, runtime) in runtime_states {
+        cooldowns.insert(key.clone(), runtime.cooldowns.clone());
+        no_activity.insert(
+            key.clone(),
+            no_activity_by_rule(&runtime.rules, &runtime.state.no_activity_states),
+        );
+    }
+    StateDocument::from_parts(cursors.clone(), cooldowns, no_activity)
+}
+
+/// Records `latest` as `key`'s cursor and, when it advanced, hands the
+/// contract's state to the writer task.
+///
+/// Issue #281: cooldown and NoActivity state are written alongside the cursor
+/// so they survive a restart. Issue #437: they come from the task's live
+/// tracker and poll state, not the map loaded at startup, so a crash keeps
+/// every cooldown window opened since boot.
+fn persist_cursor_advance(
+    persist: &CursorPersistence,
+    rules: &[txwatch_config::RuleConfig],
+    key: &str,
+    latest: &str,
+    cooldowns: &CooldownTracker,
+    state: &ContractPollState,
+    alerting_changed: bool,
+) {
+    if persist.path.is_none() {
+        return;
+    }
+    // Scope the lock so no guard is held across an await.
+    let changed = {
+        let mut guard = lock(&persist.cursors);
+        if guard.get(key).map(String::as_str) == Some(latest) {
+            false
+        } else {
+            guard.insert(key.to_string(), latest.to_string());
+            true
+        }
+    };
+    // Issue #403: an incident or cooldown window may change while the cursor
+    // does not, so persist on either.
+    if changed || alerting_changed {
+        persist.writer.send(persistence::StateUpdate {
+            cursor_key: key.to_string(),
+            cursor: latest.to_string(),
+            cooldowns: cooldowns.clone(),
+            no_activity: no_activity_by_rule(rules, &state.no_activity_states),
+        });
+    }
 }
 
 /// Polls one contract every `interval` until `stop` reports `true`, finishing
@@ -716,22 +861,15 @@ async fn poll_contract_forever(
         .unwrap_or_else(|| "now".to_string());
     let mut cursors = HashMap::from([(key.clone(), cursor)]);
     // Poll state and cooldowns live as long as this contract's task, and are
-    // carried across reloads via `runtime`.
+    // carried across reloads via `runtime`. Issue #436: these bindings are
+    // used as-is; the persisted state file was already applied when the
+    // runtime state was first created (see `ContractRuntimeState::restored`).
     let ContractRuntimeState {
         rules,
         mut state,
         mut cooldowns,
         mut health,
     } = runtime;
-    // Issue #281: restore this contract's NoActivity states from the persisted
-    // document so a restart does not re-fire open incidents.
-    if let Some(saved) = lock(&persist.no_activity).get(&key) {
-        state.no_activity_states = saved.clone();
-    }
-    // Issue #281: restore persisted cooldown windows for this contract.
-    if let Some(saved) = lock(&persist.cooldowns).get(&key) {
-        cooldowns = saved.clone();
-    }
     let lag_threshold = ledger_lag_warn_threshold_from_env();
     // Polls are paced by a fixed-period ticker, so the period stays at
     // `interval` however long a cycle takes. The first poll happens
@@ -800,34 +938,16 @@ async fn poll_contract_forever(
                 // restart does not replay transactions we have already seen.
                 // Issue #278: hand the update to the coalescing writer task
                 // instead of doing synchronous disk I/O on this worker.
-                if persist.path.is_some() {
-                    if let Some(latest) = cursors.get(&key) {
-                        // Scope the lock so no guard is held across an await.
-                        let cursor_changed = {
-                            let mut guard = lock(&persist.cursors);
-                            if guard.get(&key) == Some(latest) {
-                                false
-                            } else {
-                                guard.insert(key.clone(), latest.clone());
-                                true
-                            }
-                        };
-                        if cursor_changed || alerting_changed {
-                            // Issue #281: snapshot cooldown and NoActivity state
-                            // alongside the cursor so it survives a restart.
-                            let cooldowns = lock(&persist.cooldowns)
-                                .get(&key)
-                                .cloned()
-                                .unwrap_or_default();
-                            let no_activity = state.no_activity_states.clone();
-                            persist.writer.send(persistence::StateUpdate {
-                                cursor_key: key.clone(),
-                                cursor: latest.clone(),
-                                cooldowns,
-                                no_activity,
-                            });
-                        }
-                    }
+                if let Some(latest) = cursors.get(&key) {
+                    persist_cursor_advance(
+                        &persist,
+                        &contract.rules,
+                        &key,
+                        latest,
+                        &cooldowns,
+                        &state,
+                        alerting_changed,
+                    );
                 }
             }
             Err(e) => {
@@ -882,7 +1002,10 @@ async fn poll_contract_forever(
     }
     {
         let mut guard = lock(&persist.no_activity);
-        guard.insert(key.clone(), state.no_activity_states.clone());
+        guard.insert(
+            key.clone(),
+            no_activity_by_rule(&contract.rules, &state.no_activity_states),
+        );
     }
 
     let cursor = cursors.remove(&key).unwrap_or_else(|| "now".to_string());
@@ -952,6 +1075,13 @@ fn migrate_saved_cursors(
 fn load_start_state(cfg: &AppConfig) -> StateDocument {
     let mut doc = load_state(cfg);
     let saved = std::mem::take(&mut doc.cursors);
+    doc.cursors = resolve_cursors(cfg, saved);
+    doc
+}
+
+/// Resolve `saved` cursors against `cfg`'s contracts: migrate legacy keys and
+/// give every configured contract an entry (`now` when nothing was saved).
+fn resolve_cursors(cfg: &AppConfig, saved: HashMap<String, String>) -> HashMap<String, String> {
     let configured: Vec<(String, String)> = cfg
         .contracts
         .iter()
@@ -962,8 +1092,7 @@ fn load_start_state(cfg: &AppConfig) -> StateDocument {
     for (key, _) in configured {
         cursors.entry(key).or_insert_with(|| "now".to_string());
     }
-    doc.cursors = cursors;
-    doc
+    cursors
 }
 
 /// Shared cursor state a per-contract task needs to persist the whole cursor
@@ -971,31 +1100,19 @@ fn load_start_state(cfg: &AppConfig) -> StateDocument {
 struct CursorPersistence {
     /// Every contract's latest cursor, shared across tasks.
     cursors: Arc<Mutex<HashMap<String, String>>>,
-    /// `None` when `cursor_file` is not configured.
+    /// `None` when neither `state_file` nor `cursor_file` is configured.
     path: Option<PathBuf>,
     /// Issue #278: coalescing writer task that owns the fsync path.
     writer: StateHandle,
     /// Issue #281: persisted cooldown windows, keyed by cursor key.
     cooldowns: Arc<Mutex<HashMap<String, CooldownTracker>>>,
     /// Issue #281: persisted NoActivity states, keyed by cursor key.
-    no_activity: Arc<Mutex<HashMap<String, Vec<NoActivityState>>>>,
+    no_activity: Arc<Mutex<HashMap<String, HashMap<String, NoActivityState>>>>,
 }
 
 /// Lock a mutex, recovering the contents if a previous holder panicked.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Write the cursor map to `path` atomically: a temp file in the same directory
-/// is written and fsynced, then renamed over the target, and the directory is
-/// fsynced so the rename itself survives a crash. An interrupted write
-/// therefore leaves the previous file intact rather than a truncated one.
-///
-/// Issue #278: this is synchronous and must only be called from a blocking
-/// context (see [`persistence::write_state_blocking`]).
-fn write_cursor_file(path: &Path, cursors: &HashMap<String, String>) -> Result<()> {
-    let doc = StateDocument::from_cursors(cursors.clone());
-    persistence::write_state_blocking(path, &doc)
 }
 
 fn build_poll_client(cfg: &AppConfig) -> Result<Client> {
@@ -1020,6 +1137,10 @@ pub struct CycleReport {
     pub poll_failures: u64,
     /// Webhooks that could not be delivered after all retries.
     pub webhook_failures: u64,
+    /// Transactions skipped because their enrichment failed (#433).
+    pub skipped: u64,
+    /// Rule matches dropped by a cooldown (#433).
+    pub suppressed: u64,
 }
 
 impl CycleReport {
@@ -1048,7 +1169,7 @@ pub async fn run_once_with_concurrency(
 ) -> Result<CycleReport> {
     let client = build_poll_client(&cfg)?;
     // Issue #279: fail fast if another instance shares this cursor file.
-    let _state_lock = acquire_state_lock(cfg.cursor_file.as_deref())?;
+    let _state_lock = acquire_state_lock(cfg.state_path())?;
     // Issue #281: load cursors, cooldowns and NoActivity states so a cron run
     // enforces cooldowns across runs and does not re-fire open incidents.
     let loaded = load_state(&cfg);
@@ -1059,7 +1180,7 @@ pub async fn run_once_with_concurrency(
     // Per-contract cooldown trackers and NoActivity states, seeded from the
     // persisted document.
     let mut cooldowns: HashMap<String, CooldownTracker> = loaded.cooldowns;
-    let mut no_activity: HashMap<String, Vec<NoActivityState>> = loaded.no_activity;
+    let mut no_activity: HashMap<String, HashMap<String, NoActivityState>> = loaded.no_activity;
 
     let semaphore = Arc::new(tokio::sync::Semaphore::new(concurrency));
     let mut tasks = JoinSet::new();
@@ -1073,7 +1194,8 @@ pub async fn run_once_with_concurrency(
             .unwrap_or_else(|| "now".to_string());
         let mut contract_cursors = HashMap::from([(key.clone(), cursor)]);
         let mut state = ContractPollState::default();
-        state.no_activity_states = no_activity.remove(&key).unwrap_or_default();
+        state.no_activity_states =
+            no_activity_by_index(&contract.rules, &no_activity.remove(&key).unwrap_or_default());
         let mut tracker = cooldowns.remove(&key).unwrap_or_default();
         tasks.spawn(async move {
             let _permit = permit.acquire_owned().await;
@@ -1100,12 +1222,18 @@ pub async fn run_once_with_concurrency(
                     cursors.insert(key.clone(), cursor.clone());
                 }
                 cooldowns.insert(key.clone(), tracker);
-                no_activity.insert(key.clone(), state.no_activity_states);
+                let suppressed = state.suppressed;
+                no_activity.insert(
+                    key.clone(),
+                    no_activity_by_rule(&contract.rules, &state.no_activity_states),
+                );
                 match result {
-                    Ok((txs, alerts, webhook_failures, _skipped)) => {
+                    Ok((txs, alerts, webhook_failures, skipped)) => {
                         report.transactions += txs;
                         report.alerts += alerts;
                         report.webhook_failures += webhook_failures;
+                        report.skipped += skipped;
+                        report.suppressed += suppressed;
                     }
                     Err(e) => {
                         log_poll_failure(&contract, 1, &e);
@@ -1130,6 +1258,55 @@ pub async fn run_once_with_concurrency(
 
 /// The Horizon base URL to poll for `contract`: its override when set, else the
 /// network's own instance.
+/// Estimated request rate above which a Horizon host is warned about (#434).
+/// Public Horizon allows roughly 3600 requests per hour per client.
+const HORIZON_RATE_WARN_RPS: f64 = 1.0;
+
+/// Contracts polled more often than this are named in the rate warning.
+const FAST_POLL_SECONDS: u64 = 10;
+
+/// Estimated polling load on one Horizon host (#434).
+#[derive(Debug, Clone, PartialEq)]
+struct HorizonPollLoad {
+    host: String,
+    /// One request per poll per contract (more when a poll pages).
+    requests_per_second: f64,
+    /// Labels of contracts on this host with an effective interval below
+    /// [`FAST_POLL_SECONDS`].
+    fast_contracts: Vec<String>,
+}
+
+/// Group enabled contracts by Horizon host and estimate each host's rate.
+fn horizon_poll_load(cfg: &AppConfig) -> Vec<HorizonPollLoad> {
+    let mut loads: Vec<HorizonPollLoad> = Vec::new();
+    for contract in cfg.contracts.iter().filter(|c| c.enabled) {
+        let base = poll_base_url(contract);
+        let host = reqwest::Url::parse(base)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned))
+            .unwrap_or_else(|| base.to_owned());
+        let interval = contract
+            .effective_poll_interval(cfg.poll_interval_seconds)
+            .max(1);
+        let idx = match loads.iter().position(|l| l.host == host) {
+            Some(i) => i,
+            None => {
+                loads.push(HorizonPollLoad {
+                    host,
+                    requests_per_second: 0.0,
+                    fast_contracts: Vec::new(),
+                });
+                loads.len() - 1
+            }
+        };
+        loads[idx].requests_per_second += 1.0 / interval as f64;
+        if interval < FAST_POLL_SECONDS {
+            loads[idx].fast_contracts.push(contract.label.clone());
+        }
+    }
+    loads
+}
+
 pub(crate) fn poll_base_url(contract: &WatchedContract) -> &str {
     contract
         .horizon_base_url_override
@@ -1308,7 +1485,7 @@ impl TransactionSource for HorizonSource<'_> {
                 "Horizon returned 429 — rate limited"
             );
             #[cfg(feature = "metrics")]
-            metrics::inc_horizon_rate_limited(contract.network.as_str());
+            metrics::inc_horizon_rate_limited(&contract.label, contract.network.as_str());
             return Ok(FetchOutcome::RateLimited {
                 retry_after: applied_delay,
             });
@@ -1664,10 +1841,6 @@ async fn poll_contract<S: TransactionSource + ?Sized>(
                 &enriched,
                 chrono::Utc::now(),
             ));
-            // Issue #400: a `LargeTransfer` payload must report the amount that
-            // actually triggered the rule (the configured direction), not the
-            // sum of every in and out leg. The breakdown is attached too.
-            apply_large_transfer_amounts(&contract.contract_id, &contract.rules, &mut payloads);
 
             if payloads.is_empty() {
                 debug!(contract = %contract.label, tx = %tx_hash,
@@ -2011,73 +2184,13 @@ pub async fn replay_transaction(
         enriched = enriched.with_events(events);
     }
 
-    let mut payloads = evaluate_contract(
+    // Issue #400: LargeTransfer amounts follow the rule's direction; that is
+    // computed in `txwatch_rules::evaluate`, shared with the live poll path.
+    Ok(evaluate_contract(
         contract,
         contract.network.horizon_base_url(),
         &enriched,
-    );
-    // Issue #400: keep replay payloads consistent with the live poll path.
-    apply_large_transfer_amounts(&contract.contract_id, &contract.rules, &mut payloads);
-    Ok(payloads)
-}
-
-/// Sum of the contract's transfers in `direction` (`"in"` or `"out"`).
-///
-/// Issue #400: `LargeTransfer` alerts are evaluated per direction, so the
-/// payload must report the amount that fired the rule rather than the sum of
-/// every in and out leg.
-pub fn contract_amount_stroops(
-    transfers: &[txwatch_rules::ContractTransfer],
-    contract_id: &str,
-    direction: &str,
-) -> u64 {
-    transfers
-        .iter()
-        .filter(|t| match direction {
-            "in" => t.to == contract_id,
-            "out" => t.from == contract_id,
-            _ => false,
-        })
-        .map(|t| t.amount_stroops)
-        .fold(0u64, |acc, amount| acc.saturating_add(amount))
-}
-
-/// Rewrites the amount fields of every `LargeTransfer` payload in `payloads`
-/// from the rule's configured direction, and fills in the in/out breakdown.
-///
-/// Shared by the live poll path and `txwatch replay` so both report the same
-/// numbers.
-pub fn apply_large_transfer_amounts(
-    contract_id: &str,
-    rules: &[txwatch_config::AlertRuleConfig],
-    payloads: &mut [txwatch_rules::AlertPayload],
-) {
-    for payload in payloads.iter_mut() {
-        if payload.rule_type != "LargeTransfer" {
-            continue;
-        }
-        let Some(rule) = rules
-            .iter()
-            .find(|r| r.name == payload.rule_triggered)
-            .map(|r| &r.rule)
-        else {
-            continue;
-        };
-        let txwatch_config::AlertRule::LargeTransfer {
-            direction,
-            threshold_xlm: _,
-        } = rule
-        else {
-            continue;
-        };
-        let transfers = payload.contract_transfers.as_deref().unwrap_or(&[]);
-        let amount_in = contract_amount_stroops(transfers, contract_id, "in");
-        let amount_out = contract_amount_stroops(transfers, contract_id, "out");
-        let direction = direction.as_str();
-        payload.amount_stroops = Some(contract_amount_stroops(transfers, contract_id, direction));
-        payload.amount_in_stroops = Some(amount_in);
-        payload.amount_out_stroops = Some(amount_out);
-    }
+    ))
 }
 
 /// Runs the contract's rules against `tx`, linking to `horizon_base`.
@@ -2450,6 +2563,65 @@ async fn horizon_response_error(response: reqwest::Response, url: &str) -> anyho
     )
 }
 
+/// Attempts per operations page before the transaction is evaluated degraded (#435).
+const OPERATION_FETCH_ATTEMPTS: u32 = 3;
+/// First retry delay; doubles per attempt, with jitter.
+const OPERATION_RETRY_BASE: Duration = Duration::from_millis(200);
+/// Longest `Retry-After` honoured for an operations fetch; a longer one gives
+/// up rather than stalling the whole poll cycle.
+const OPERATION_MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+
+/// GET one operations page, retrying transient failures (#435): connection
+/// errors and 5xx responses back off with jitter, and a 429 waits for its
+/// `Retry-After`. Other client errors and unparsable bodies fail at once.
+async fn fetch_operations_page(client: &Client, url: &str) -> Result<OperationsPage> {
+    let mut attempt = 1;
+    loop {
+        let wait = match client.get(url).send().await {
+            Ok(response) if response.status().is_success() => {
+                return response
+                    .json()
+                    .await
+                    .with_context(|| format!("failed to parse operations from {}", url));
+            }
+            Ok(response) if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let header = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let (_, applied) = retry_after_delay(header.as_deref(), Utc::now());
+                if attempt >= OPERATION_FETCH_ATTEMPTS || applied > OPERATION_MAX_RETRY_AFTER {
+                    return Err(horizon_response_error(response, url).await);
+                }
+                applied
+            }
+            Ok(response) if response.status().is_server_error() => {
+                if attempt >= OPERATION_FETCH_ATTEMPTS {
+                    return Err(horizon_response_error(response, url).await);
+                }
+                jittered(
+                    OPERATION_RETRY_BASE * 2u32.pow(attempt - 1),
+                    OPERATION_MAX_RETRY_AFTER,
+                )
+            }
+            Ok(response) => return Err(horizon_response_error(response, url).await),
+            Err(e) => {
+                if attempt >= OPERATION_FETCH_ATTEMPTS {
+                    return Err(e).with_context(|| format!("GET {} failed", url));
+                }
+                jittered(
+                    OPERATION_RETRY_BASE * 2u32.pow(attempt - 1),
+                    OPERATION_MAX_RETRY_AFTER,
+                )
+            }
+        };
+        debug!(url = %url, attempt, wait_ms = wait.as_millis() as u64, "retrying operations fetch");
+        tokio::time::sleep(wait).await;
+        attempt += 1;
+    }
+}
+
 /// Fetch all operations for a single transaction from Horizon.
 /// Requests the maximum page size and follows `_links.next` while pages are full.
 #[tracing::instrument(skip(client), fields(tx = %tx_hash))]
@@ -2469,20 +2641,7 @@ async fn fetch_soroban_details(
     let mut ops: Vec<HorizonOperation> = Vec::new();
 
     for _ in 0..MAX_OPERATION_PAGES {
-        let response = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {} failed", url))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(horizon_response_error(response, &url).await);
-        }
-
-        let page: OperationsPage = response
-            .json()
-            .await
-            .with_context(|| format!("failed to parse operations from {}", url))?;
+        let page = fetch_operations_page(client, &url).await?;
 
         ops.extend(page._embedded.records);
 
@@ -4544,27 +4703,6 @@ mod amount_and_cursor_tests {
         assert_eq!(total(&details), Some(50_000_000));
     }
 
-    /// Issue #400: a `LargeTransfer` alert reports the amount in the rule's
-    /// direction, not the sum of every in and out leg.
-    #[test]
-    fn large_transfer_amount_follows_the_rule_direction() {
-        let transfers = vec![
-            txwatch_rules::ContractTransfer {
-                from: String::new(),
-                to: ID.to_string(),
-                amount_stroops: 10_000_000_000,
-            },
-            txwatch_rules::ContractTransfer {
-                from: ID.to_string(),
-                to: String::new(),
-                amount_stroops: 9_000_000_000,
-            },
-        ];
-        assert_eq!(contract_amount_stroops(&transfers, ID, "in"), 10_000_000_000);
-        assert_eq!(contract_amount_stroops(&transfers, ID, "out"), 9_000_000_000);
-        assert_eq!(contract_amount_stroops(&transfers, ID, "both"), 0);
-    }
-
     /// Issue #265: an upgrade through `update_current_contract_wasm` is
     /// detected even though the invoked function is not named `upgrade`.
     #[test]
@@ -4671,5 +4809,605 @@ mod amount_and_cursor_tests {
         let migrated =
             migrate_saved_cursors(saved(&[(other, "9")]), &configured(&[(key.as_str(), ID)]));
         assert_eq!(migrated.get(other).map(String::as_str), Some("9"));
+    }
+}
+
+/// Issues #436–#439: runtime and persisted state must survive reloads,
+/// graceful shutdowns and crashes.
+#[cfg(test)]
+mod state_persistence_tests {
+    use super::*;
+    use txwatch_config::{AlertRule, Network, RuleConfig};
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+    const COOLDOWN_SECS: u64 = 3600;
+
+    fn rule_config(rule: AlertRule, cooldown_seconds: Option<u64>) -> RuleConfig {
+        let mut cfg: RuleConfig =
+            serde_json::from_str(r#"{"type":"AnyTransaction"}"#).expect("minimal rule");
+        cfg.rule = rule;
+        cfg.cooldown_seconds = cooldown_seconds;
+        cfg
+    }
+
+    fn contract(rules: Vec<RuleConfig>, horizon: Option<String>) -> WatchedContract {
+        WatchedContract {
+            label: "state".into(),
+            contract_id: CONTRACT_ID.into(),
+            network: Network::Testnet,
+            rules,
+            webhook_url: Some("https://hooks.example.com/test".into()),
+            webhook_secret: None,
+            poll_interval_seconds: None,
+            enabled: true,
+            soroban_rpc_url: None,
+            horizon_base_url_override: horizon,
+            webhook_format: Default::default(),
+            webhook_headers: Default::default(),
+            webhook_routing_key: None,
+            webhooks: Vec::new(),
+            batch_alerts: false,
+        }
+    }
+
+    fn cooled_contract(horizon: Option<String>) -> WatchedContract {
+        contract(
+            vec![rule_config(AlertRule::AnyTransaction, Some(COOLDOWN_SECS))],
+            horizon,
+        )
+    }
+
+    fn rule_name(contract: &WatchedContract) -> String {
+        contract.rules[0].rule.label()
+    }
+
+    /// Opens a cooldown window for the contract's first rule, as a fired
+    /// alert would.
+    fn start_cooldown(tracker: &mut CooldownTracker, contract: &WatchedContract) {
+        assert_eq!(
+            tracker.check(CONTRACT_ID, &rule_name(contract), COOLDOWN_SECS, Utc::now()),
+            Some(0),
+            "first match must fire and open the window"
+        );
+    }
+
+    /// `true` when a new match of the contract's first rule is suppressed.
+    fn suppresses(tracker: &CooldownTracker, contract: &WatchedContract) -> bool {
+        tracker
+            .clone()
+            .check(CONTRACT_ID, &rule_name(contract), COOLDOWN_SECS, Utc::now())
+            .is_none()
+    }
+
+    fn temp_state_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "txwatch_state_{}_{}.json",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        path
+    }
+
+    async fn empty_horizon() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "_embedded": { "records": [] } })),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn persistence_for(
+        cursors: HashMap<String, String>,
+        path: Option<PathBuf>,
+        writer: StateHandle,
+    ) -> CursorPersistence {
+        CursorPersistence {
+            cursors: Arc::new(Mutex::new(cursors)),
+            path,
+            writer,
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
+            no_activity: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Issue #436: a cooldown started before SIGHUP must still suppress after
+    /// the reload. The polling task hands back the runtime state it was given
+    /// (it no longer rebinds fresh values), and the reload keeps it.
+    #[tokio::test]
+    async fn cooldown_started_before_reload_still_suppresses_after_it() {
+        let horizon = empty_horizon().await;
+        let contract = cooled_contract(Some(horizon.uri()));
+        let key = contract.cursor_key();
+
+        // Generation 1 starts and a cooldown window opens.
+        let mut runtime_states = HashMap::new();
+        let mut runtime = select_runtime_state(
+            &mut runtime_states,
+            &HashMap::new(),
+            &HashMap::new(),
+            &contract,
+        );
+        start_cooldown(&mut runtime.cooldowns, &contract);
+
+        // SIGHUP: the task finishes its in-flight poll and hands its state back.
+        let (_stop_tx, stop_rx) = watch::channel(true);
+        let persist = persistence_for(
+            HashMap::from([(key.clone(), "now".to_string())]),
+            None,
+            spawn_state_writer(None, StateDocument::default()).handle(),
+        );
+        let (returned_key, _cursor, returned) = poll_contract_forever(
+            Client::new(),
+            contract.clone(),
+            Duration::from_secs(3600),
+            1,
+            true,
+            Arc::new(Counters::default()),
+            stop_rx,
+            persist,
+            runtime,
+        )
+        .await;
+        assert_eq!(returned_key, key);
+        assert!(
+            suppresses(&returned.cooldowns, &contract),
+            "the polling task dropped the cooldown it was handed"
+        );
+        runtime_states.insert(key.clone(), returned);
+
+        // Generation 2 (same rules): the in-memory state wins over the
+        // (empty) persisted maps, so the window is still enforced.
+        let reloaded = select_runtime_state(
+            &mut runtime_states,
+            &HashMap::new(),
+            &HashMap::new(),
+            &contract,
+        );
+        assert!(
+            suppresses(&reloaded.cooldowns, &contract),
+            "cooldown started before the reload no longer suppresses"
+        );
+    }
+
+    /// Issue #436: the explicit precedence rules for persisted vs runtime state.
+    #[test]
+    fn runtime_state_precedence_on_start_and_reload() {
+        let contract = cooled_contract(None);
+        let key = contract.cursor_key();
+
+        let mut tracker = CooldownTracker::new();
+        start_cooldown(&mut tracker, &contract);
+        let persisted_cooldowns = HashMap::from([(key.clone(), tracker)]);
+        let incident = NoActivityState::Alerting {
+            incident_alert_id: "persisted".into(),
+        };
+        let persisted_no_activity = HashMap::from([(
+            key.clone(),
+            HashMap::from([(
+                txwatch_rules::rule_identity(&contract.rules[0]),
+                incident.clone(),
+            )]),
+        )]);
+
+        // First time this process sees the contract: restored from the file.
+        let mut runtime_states = HashMap::new();
+        let first = select_runtime_state(
+            &mut runtime_states,
+            &persisted_cooldowns,
+            &persisted_no_activity,
+            &contract,
+        );
+        assert!(suppresses(&first.cooldowns, &contract));
+        assert_eq!(
+            first.state.no_activity_states,
+            vec![incident],
+            "NoActivity state not restored from the state file"
+        );
+
+        // Same rules on reload: the in-memory state wins over the file.
+        runtime_states
+            .get_mut(&key)
+            .unwrap()
+            .state
+            .no_activity_states = vec![];
+        let same = select_runtime_state(
+            &mut runtime_states,
+            &persisted_cooldowns,
+            &persisted_no_activity,
+            &contract,
+        );
+        assert!(
+            same.state.no_activity_states.is_empty(),
+            "state file overrode the newer runtime state"
+        );
+
+        // Rules changed: reset, ignoring both runtime and persisted state.
+        let mut changed = contract.clone();
+        changed.rules[0].cooldown_seconds = Some(COOLDOWN_SECS + 1);
+        let reset = select_runtime_state(
+            &mut runtime_states,
+            &persisted_cooldowns,
+            &persisted_no_activity,
+            &changed,
+        );
+        assert!(!suppresses(&reset.cooldowns, &contract));
+        assert!(reset.state.no_activity_states.is_empty());
+    }
+
+    /// Issue #437: a cursor-advance write carries the live cooldown tracker,
+    /// so a crash (no graceful shutdown) keeps windows opened since boot and
+    /// the restarted process still enforces them.
+    #[tokio::test]
+    async fn crash_restart_keeps_cooldown_opened_since_boot() {
+        let path = temp_state_file("crash_cooldown");
+        let contract = cooled_contract(None);
+        let key = contract.cursor_key();
+        let cfg = AppConfig {
+            contracts: vec![contract.clone()],
+            state_file: Some(path.display().to_string()),
+            ..AppConfig::default()
+        };
+
+        // Boot with no saved state: the startup cooldown map is empty.
+        let loaded = load_state(&cfg);
+        let writer = spawn_state_writer(state_path(&cfg), loaded.clone());
+        let handle = writer.handle();
+        let persist = persistence_for(
+            resolve_cursors(&cfg, loaded.cursors.clone()),
+            Some(path.clone()),
+            handle.clone(),
+        );
+
+        // A cooldown opens after boot, then the cursor advances.
+        let mut live = CooldownTracker::new();
+        start_cooldown(&mut live, &contract);
+        persist_cursor_advance(
+            &persist,
+            &key,
+            "12345",
+            &live,
+            &ContractPollState::default(),
+        );
+        handle.flush().await;
+
+        // Crash: the process dies without a graceful shutdown, so only the
+        // per-cycle writes reached disk.
+        drop(persist);
+        drop(handle);
+        std::mem::forget(writer);
+
+        // Restart.
+        let reloaded = load_state(&cfg);
+        assert_eq!(
+            reloaded.cursors.get(&key).map(String::as_str),
+            Some("12345")
+        );
+        let restarted = select_runtime_state(
+            &mut HashMap::new(),
+            &reloaded.cooldowns,
+            &reloaded.no_activity,
+            &contract,
+        );
+        assert!(
+            suppresses(&restarted.cooldowns, &contract),
+            "cooldown opened since boot was not persisted before the crash"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Issue #438: a graceful stop must write the full state document. An
+    /// open NoActivity incident survives two stop/start cycles without being
+    /// re-fired (a re-fire would replace its incident id).
+    #[tokio::test]
+    async fn graceful_stop_keeps_no_activity_incident_and_cooldowns() {
+        let path = temp_state_file("graceful_stop");
+        let horizon = empty_horizon().await;
+        let contract = contract(
+            vec![
+                rule_config(AlertRule::NoActivity { minutes: 1 }, None),
+                rule_config(AlertRule::AnyTransaction, Some(COOLDOWN_SECS)),
+            ],
+            Some(horizon.uri()),
+        );
+        let key = contract.cursor_key();
+        let cooled_rule = contract.rules[1].rule.label();
+
+        let open_incident = HashMap::from([
+            (
+                txwatch_rules::rule_identity(&contract.rules[0]),
+                NoActivityState::Alerting {
+                    incident_alert_id: "incident-1".into(),
+                },
+            ),
+            (
+                txwatch_rules::rule_identity(&contract.rules[1]),
+                NoActivityState::Active,
+            ),
+        ]);
+        let mut cooldowns = CooldownTracker::new();
+        cooldowns.check(CONTRACT_ID, &cooled_rule, COOLDOWN_SECS, Utc::now());
+        persistence::write_state_blocking(
+            &path,
+            &StateDocument::from_parts(
+                HashMap::from([(key.clone(), "now".to_string())]),
+                HashMap::from([(key.clone(), cooldowns)]),
+                HashMap::from([(key.clone(), open_incident.clone())]),
+            ),
+        )
+        .unwrap();
+
+        let cfg = AppConfig {
+            contracts: vec![contract.clone()],
+            state_file: Some(path.display().to_string()),
+            ..AppConfig::default()
+        };
+
+        for run in 1..=2 {
+            let polled_before = horizon.received_requests().await.unwrap().len();
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let handle = tokio::spawn(run_with_shutdown(cfg.clone(), true, shutdown_rx));
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while horizon.received_requests().await.unwrap().len() <= polled_before {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "run {run}: Horizon was never polled"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            shutdown_tx.send(true).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), handle)
+                .await
+                .expect("graceful shutdown")
+                .unwrap()
+                .unwrap();
+
+            let on_disk = load_state(&cfg);
+            assert_eq!(
+                on_disk.no_activity.get(&key),
+                Some(&open_incident),
+                "run {run}: open NoActivity incident lost or re-fired"
+            );
+            let tracker = on_disk
+                .cooldowns
+                .get(&key)
+                .unwrap_or_else(|| panic!("run {run}: cooldowns erased on graceful stop"));
+            assert!(
+                tracker
+                    .clone()
+                    .check(CONTRACT_ID, &cooled_rule, COOLDOWN_SECS, Utc::now())
+                    .is_none(),
+                "run {run}: cooldown window lost on graceful stop"
+            );
+        }
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Cursors written by the state writer are read back on the next start:
+    /// the file is a `StateDocument`, not a flat cursor map.
+    #[test]
+    fn load_cursors_reads_the_state_document_format() {
+        let path = temp_state_file("cursor_format");
+        let contract = cooled_contract(None);
+        let key = contract.cursor_key();
+        persistence::write_state_blocking(
+            &path,
+            &StateDocument::from_cursors(HashMap::from([
+                (key.clone(), "777".to_string()),
+                ("mainnet:OTHER".to_string(), "888".to_string()),
+            ])),
+        )
+        .unwrap();
+        let cfg = AppConfig {
+            contracts: vec![contract],
+            cursor_file: Some(path.display().to_string()),
+            ..AppConfig::default()
+        };
+        let cursors = load_start_state(&cfg).cursors;
+        assert_eq!(cursors.get(&key).map(String::as_str), Some("777"));
+        assert_eq!(
+            cursors.get("mainnet:OTHER").map(String::as_str),
+            Some("888")
+        );
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// #441: a second `run_with_reload` on the same state file must refuse to
+/// start instead of silently sharing (and overwriting) the state.
+#[cfg(test)]
+mod state_lock_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn second_instance_on_the_same_state_file_returns_an_error() {
+        let state = std::env::temp_dir().join(format!(
+            "txwatch_second_instance_{}.json",
+            std::process::id()
+        ));
+        let cfg = AppConfig {
+            state_file: Some(state.display().to_string()),
+            ..AppConfig::default()
+        };
+        let _running = acquire_state_lock(cfg.state_path()).expect("first instance");
+
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_reload_tx, reload_rx) = mpsc::channel(1);
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_with_reload(cfg, true, shutdown_rx, reload_rx),
+        )
+        .await
+        .expect("a locked state file must fail fast, not start polling");
+        let err = result.expect_err("second instance must not start");
+        assert!(
+            err.downcast_ref::<StateLockHeld>().is_some(),
+            "unexpected error: {err:#}"
+        );
+        drop(_running);
+        let _ = std::fs::remove_file(state_lock_path(state.to_str().unwrap()));
+    }
+}
+
+/// #434 and #435.
+#[cfg(test)]
+mod poll_rate_and_retry_tests {
+    use super::*;
+    use txwatch_config::Network;
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+
+    fn contract(label: &str, interval: Option<u64>, horizon: Option<&str>) -> WatchedContract {
+        WatchedContract {
+            label: label.into(),
+            contract_id: ID.into(),
+            network: Network::Testnet,
+            rules: vec![],
+            webhook_url: None,
+            webhook_secret: None,
+            poll_interval_seconds: interval,
+            enabled: true,
+            soroban_rpc_url: None,
+            horizon_base_url_override: horizon.map(str::to_owned),
+            webhook_format: Default::default(),
+            webhook_headers: Default::default(),
+            webhook_routing_key: None,
+            webhooks: Vec::new(),
+            batch_alerts: false,
+        }
+    }
+
+    /// #434: the load is estimated per Horizon host from each contract's own
+    /// effective interval, and the fast contracts are named.
+    #[test]
+    fn poll_load_is_grouped_by_host_and_names_fast_contracts() {
+        let mut cfg = AppConfig::default();
+        cfg.poll_interval_seconds = 60;
+        cfg.contracts = vec![
+            contract("fast-a", Some(2), Some("https://horizon.example.com")),
+            contract("fast-b", Some(5), Some("https://horizon.example.com/")),
+            contract("slow", None, Some("https://horizon.example.com")),
+            contract("other", Some(1), Some("https://other.example.com")),
+        ];
+        let loads = horizon_poll_load(&cfg);
+        assert_eq!(loads.len(), 2);
+
+        let main = loads
+            .iter()
+            .find(|l| l.host == "horizon.example.com")
+            .unwrap();
+        assert!((main.requests_per_second - (0.5 + 0.2 + 1.0 / 60.0)).abs() < 1e-9);
+        assert_eq!(main.fast_contracts, vec!["fast-a", "fast-b"]);
+        assert!(main.requests_per_second < HORIZON_RATE_WARN_RPS);
+
+        let other = loads
+            .iter()
+            .find(|l| l.host == "other.example.com")
+            .unwrap();
+        assert!(other.requests_per_second >= HORIZON_RATE_WARN_RPS);
+        assert_eq!(other.fast_contracts, vec!["other"]);
+    }
+
+    #[test]
+    fn disabled_contracts_add_no_load() {
+        let mut cfg = AppConfig::default();
+        let mut off = contract("off", Some(1), None);
+        off.enabled = false;
+        cfg.contracts = vec![off];
+        assert!(horizon_poll_load(&cfg).is_empty());
+    }
+
+    fn empty_ops_page() -> serde_json::Value {
+        serde_json::json!({ "_embedded": { "records": [] } })
+    }
+
+    /// #435: a single transient 502 is retried instead of degrading the
+    /// transaction.
+    #[tokio::test]
+    async fn operations_fetch_retries_a_transient_server_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("/transactions/.*/operations"))
+            .respond_with(ResponseTemplate::new(502))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/transactions/.*/operations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_ops_page()))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        fetch_soroban_details(&Client::new(), &server.uri(), "abc", ID)
+            .await
+            .expect("a transient 502 must be retried");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// #435: a 429 is retried after its Retry-After.
+    #[tokio::test]
+    async fn operations_fetch_honours_retry_after_on_429() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("/transactions/.*/operations"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/transactions/.*/operations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_ops_page()))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+
+        fetch_soroban_details(&Client::new(), &server.uri(), "abc", ID)
+            .await
+            .expect("a 429 with a short Retry-After must be retried");
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// #435: persistent failures give up after the attempt budget, and a
+    /// non-transient client error is not retried at all.
+    #[tokio::test]
+    async fn operations_fetch_gives_up_after_three_attempts_and_skips_4xx() {
+        let failing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&failing)
+            .await;
+        assert!(
+            fetch_soroban_details(&Client::new(), &failing.uri(), "abc", ID)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            failing.received_requests().await.unwrap().len(),
+            OPERATION_FETCH_ATTEMPTS as usize
+        );
+
+        let missing = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&missing)
+            .await;
+        assert!(
+            fetch_soroban_details(&Client::new(), &missing.uri(), "abc", ID)
+                .await
+                .is_err()
+        );
+        assert_eq!(missing.received_requests().await.unwrap().len(), 1);
     }
 }

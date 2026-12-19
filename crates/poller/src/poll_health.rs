@@ -2,22 +2,17 @@
 //! capped exponential back-off, unhealthy/recovered transitions, and a
 //! deterministic per-contract start offset that spreads polls out in time.
 
-#![allow(dead_code)]
-
 use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
+    hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
+
+use sha2::{Digest, Sha256};
 
 use tokio::time::MissedTickBehavior;
 
 /// Consecutive failed polls after which a contract is reported unhealthy.
 pub(crate) const UNHEALTHY_THRESHOLD: u32 = 5;
-
-/// Consecutive webhook delivery failures after which a receiver is reported
-/// unhealthy.
-pub(crate) const WEBHOOK_UNHEALTHY_THRESHOLD: u32 = 5;
 
 /// Upper bound on the delay between polls of a failing contract. A poll
 /// interval longer than this is never shortened.
@@ -43,13 +38,18 @@ pub(crate) fn jitter_percent_from_env() -> u64 {
 /// Deterministic per-contract offset in `[0, interval * percent / 100)`,
 /// derived from the contract ID so a contract keeps the same offset across
 /// restarts and reloads. `percent == 0` disables it.
+///
+/// The ID is hashed with SHA-256 (#431): `DefaultHasher`'s algorithm is
+/// unspecified and may change between Rust releases, which would reshuffle
+/// every contract's offset on a toolchain bump.
 pub(crate) fn start_offset(contract_id: &str, interval: Duration, percent: u64) -> Duration {
     if percent == 0 {
         return Duration::ZERO;
     }
-    let mut hasher = DefaultHasher::new();
-    contract_id.hash(&mut hasher);
-    let fraction = (hasher.finish() % 1000) as f64 / 1000.0;
+    let digest = Sha256::digest(contract_id.as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    let fraction = (u64::from_be_bytes(first) % 1000) as f64 / 1000.0;
     interval.mul_f64(percent.min(100) as f64 / 100.0 * fraction)
 }
 
@@ -64,35 +64,6 @@ pub(crate) fn poll_ticker(interval: Duration, offset: Duration) -> tokio::time::
     ticker
 }
 
-/// Result of a single contract poll cycle. Replaces the previous anonymous
-/// `(u64, u64, u64, u64)` tuple so call sites cannot mix up the fields.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PollOutcome {
-    /// Events observed in this cycle.
-    pub(crate) events: u64,
-    /// Events successfully delivered to webhook receivers.
-    pub(crate) webhook_delivered: u64,
-    /// Webhook deliveries that failed in this cycle.
-    pub(crate) webhook_failures: u64,
-    /// Events skipped (e.g. already seen or filtered).
-    pub(crate) skipped: u64,
-}
-
-impl PollOutcome {
-    /// Total events processed in this cycle.
-    pub(crate) fn total(&self) -> u64 {
-        self.events
-            .saturating_add(self.webhook_delivered)
-            .saturating_add(self.webhook_failures)
-            .saturating_add(self.skipped)
-    }
-
-    /// Whether any webhook delivery failed in this cycle.
-    pub(crate) fn has_webhook_failures(&self) -> bool {
-        self.webhook_failures > 0
-    }
-}
-
 /// Failure streak and last-success time for one contract.
 ///
 /// Cloneable so the reload path can carry health state forward for contracts
@@ -103,48 +74,11 @@ pub(crate) struct PollHealth {
     consecutive_failures: u32,
     last_success: Option<Instant>,
     unhealthy: bool,
-    consecutive_webhook_failures: u32,
-    webhook_unhealthy: bool,
 }
 
 impl PollHealth {
     pub(crate) fn consecutive_failures(&self) -> u32 {
         self.consecutive_failures
-    }
-
-    /// Consecutive webhook delivery failures across poll cycles.
-    pub(crate) fn consecutive_webhook_failures(&self) -> u32 {
-        self.consecutive_webhook_failures
-    }
-
-    /// Whether the webhook receiver is currently considered unhealthy.
-    pub(crate) fn webhook_unhealthy(&self) -> bool {
-        self.webhook_unhealthy
-    }
-
-    /// Whether any webhook receiver is currently considered unhealthy.
-    ///
-    /// Used by the readiness handler when `readiness_include_webhooks` is
-    /// enabled, so a persistent delivery outage can fail `/readyz` instead of
-    /// staying green while every alert is dropped.
-    pub(crate) fn any_webhook_unhealthy<'a, I>(healths: I) -> bool
-    where
-        I: IntoIterator<Item = &'a PollHealth>,
-    {
-        healths.into_iter().any(PollHealth::webhook_unhealthy)
-    }
-
-    /// Contract IDs whose webhook receivers are currently unhealthy, for
-    /// exposing `txwatch_webhook_destination_unhealthy{contract,destination}`.
-    pub(crate) fn unhealthy_webhook_contracts<'a, I>(healths: I) -> Vec<&'a str>
-    where
-        I: IntoIterator<Item = (&'a str, &'a PollHealth)>,
-    {
-        healths
-            .into_iter()
-            .filter(|(_, health)| health.webhook_unhealthy())
-            .map(|(contract_id, _)| contract_id)
-            .collect()
     }
 
     /// Time since the last successful poll, or `None` if there has been none.
@@ -173,28 +107,6 @@ impl PollHealth {
         recovered
     }
 
-    /// Records the webhook outcome of a poll cycle. Returns `true` exactly
-    /// once per streak: on the cycle that crosses
-    /// [`WEBHOOK_UNHEALTHY_THRESHOLD`] consecutive failures. A cycle with no
-    /// failures resets the streak.
-    pub(crate) fn record_webhook_outcome(&mut self, failures: u64) -> bool {
-        if failures == 0 {
-            self.consecutive_webhook_failures = 0;
-            self.webhook_unhealthy = false;
-            return false;
-        }
-        self.consecutive_webhook_failures = self
-            .consecutive_webhook_failures
-            .saturating_add(failures.min(u32::MAX as u64) as u32);
-        if !self.webhook_unhealthy
-            && self.consecutive_webhook_failures >= WEBHOOK_UNHEALTHY_THRESHOLD
-        {
-            self.webhook_unhealthy = true;
-            return true;
-        }
-        false
-    }
-
     /// Delay before the next poll: `interval` while healthy, doubling with
     /// every consecutive failure up to `max(MAX_BACKOFF, interval)`. The
     /// doubled delay is jittered (decorrelated) so contracts that failed
@@ -213,7 +125,7 @@ impl PollHealth {
 /// Applies decorrelated jitter to `base`: the result is drawn uniformly from
 /// `[base / 2, base]`, then clamped to `cap`. This keeps the delay within the
 /// same order of magnitude while breaking lockstep retries.
-fn jittered(base: Duration, cap: Duration) -> Duration {
+pub(crate) fn jittered(base: Duration, cap: Duration) -> Duration {
     let half = base / 2;
     let span = base.saturating_sub(half);
     let nanos = span.as_nanos();
@@ -286,64 +198,6 @@ mod tests {
     }
 
     #[test]
-    fn webhook_failures_track_streak_and_cross_threshold_once() {
-        let mut health = PollHealth::default();
-        let mut crossings = 0;
-        for _ in 0..WEBHOOK_UNHEALTHY_THRESHOLD + 2 {
-            if health.record_webhook_outcome(1) {
-                crossings += 1;
-            }
-        }
-        assert_eq!(crossings, 1);
-        assert!(health.webhook_unhealthy());
-        assert_eq!(
-            health.consecutive_webhook_failures(),
-            WEBHOOK_UNHEALTHY_THRESHOLD + 2
-        );
-
-        assert!(!health.record_webhook_outcome(0));
-        assert!(!health.webhook_unhealthy());
-        assert_eq!(health.consecutive_webhook_failures(), 0);
-    }
-
-    #[test]
-    fn unhealthy_webhook_contracts_are_listed() {
-        let mut healthy = PollHealth::default();
-        let mut unhealthy = PollHealth::default();
-        for _ in 0..WEBHOOK_UNHEALTHY_THRESHOLD {
-            unhealthy.record_webhook_outcome(1);
-        }
-        healthy.record_webhook_outcome(0);
-        assert!(unhealthy.webhook_unhealthy());
-
-        let healths = [("A", &healthy), ("B", &unhealthy)];
-        assert!(PollHealth::any_webhook_unhealthy(healths.iter().map(|(_, h)| *h)));
-        assert_eq!(
-            PollHealth::unhealthy_webhook_contracts(healths.iter().copied()),
-            vec!["B"]
-        );
-
-        let all_healthy = [("A", &healthy)];
-        assert!(!PollHealth::any_webhook_unhealthy(
-            all_healthy.iter().map(|(_, h)| *h)
-        ));
-        assert!(PollHealth::unhealthy_webhook_contracts(all_healthy.iter().copied()).is_empty());
-    }
-
-    #[test]
-    fn poll_outcome_exposes_webhook_failures() {
-        let outcome = PollOutcome {
-            events: 3,
-            webhook_delivered: 2,
-            webhook_failures: 1,
-            skipped: 0,
-        };
-        assert!(outcome.has_webhook_failures());
-        assert_eq!(outcome.total(), 6);
-        assert!(!PollOutcome::default().has_webhook_failures());
-    }
-
-    #[test]
     fn start_offset_is_deterministic_bounded_and_disable_able() {
         let interval = Duration::from_secs(10);
         let a = start_offset("CONTRACT_A", interval, 10);
@@ -357,6 +211,32 @@ mod tests {
         assert!(
             distinct.len() > 1,
             "offsets should differ between contracts"
+        );
+    }
+
+    /// #431: pin the offset for known IDs so a toolchain or hasher change that
+    /// would reshuffle every contract's schedule fails this test. Expected
+    /// values are the first 8 bytes of SHA-256(id), big-endian, mod 1000.
+    #[test]
+    fn start_offset_is_pinned_for_known_contract_ids() {
+        let interval = Duration::from_secs(1000);
+        // 100% of a 1000 s interval: the offset in seconds is the fraction * 1000.
+        assert_eq!(
+            start_offset("CONTRACT_A", interval, 100),
+            Duration::from_secs(158)
+        );
+        assert_eq!(
+            start_offset(
+                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+                interval,
+                100
+            ),
+            Duration::from_secs(324)
+        );
+        // 10% of a 10 s interval for the same ID scales the same fraction.
+        assert_eq!(
+            start_offset("CONTRACT_A", Duration::from_secs(10), 10),
+            Duration::from_millis(158)
         );
     }
 
