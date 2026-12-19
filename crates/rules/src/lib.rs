@@ -133,6 +133,223 @@ pub struct ContractEvent {
 
 // `DataMatcher` and the `ScVal` matching helpers live in the `scval` submodule
 // and are re-exported from the crate root.
+/// A single `data` matcher for an `EventEmitted` rule (issue #262).
+///
+/// `pointer` is an RFC 6901 JSON pointer into the event's decoded `data`
+/// (e.g. `"/amount"` or `""` for the whole value). `op` selects the
+/// comparison and `value` is the expected value as a string.
+pub use txwatch_config::DataMatcher;
+
+/// Deserialize a [`DataMatcher`], accepting both the canonical
+/// `{"pointer": …, "op": …, "value": …}` form and the documented shorthand
+/// `{"pointer": …, "eq"|"gte"|"lte": …}` form (issue #591).
+///
+/// The shorthand is normalized into the canonical `op`/`value` fields. The
+/// `Exists` operator takes no value. Unknown keys, duplicate/conflicting
+/// forms, and missing fields are rejected with a clear error.
+fn deserialize_data_matcher<'de, D>(deserializer: D) -> Result<DataMatcher, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RawDataMatcher {
+        #[serde(default)]
+        pointer: Option<String>,
+        #[serde(default)]
+        op: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        eq: Option<String>,
+        #[serde(default)]
+        gte: Option<String>,
+        #[serde(default)]
+        lte: Option<String>,
+    }
+
+    let raw = RawDataMatcher::deserialize(deserializer)?;
+
+    let mut shorthand: Vec<(&str, String)> = Vec::new();
+    if let Some(v) = raw.eq {
+        shorthand.push(("eq", v));
+    }
+    if let Some(v) = raw.gte {
+        shorthand.push(("gte", v));
+    }
+    if let Some(v) = raw.lte {
+        shorthand.push(("lte", v));
+    }
+
+    if shorthand.len() > 1 {
+        return Err(D::Error::custom(
+            "data matcher: specify at most one of `eq`, `gte` or `lte`",
+        ));
+    }
+
+    let (op, value) = match (raw.op, raw.value, shorthand.pop()) {
+        // Canonical form.
+        (Some(op), value, None) => (op, value),
+        // Shorthand form: `eq`/`gte`/`lte` implies `op` and `value`.
+        (None, None, Some((op, value))) => (op.to_owned(), Some(value)),
+        // Conflicting or incomplete combinations.
+        (Some(_), _, Some(_)) => {
+            return Err(D::Error::custom(
+                "data matcher: `op`/`value` cannot be combined with `eq`, `gte` or `lte`",
+            ));
+        }
+        (None, Some(_), Some(_)) => {
+            return Err(D::Error::custom(
+                "data matcher: `value` cannot be combined with `eq`, `gte` or `lte`",
+            ));
+        }
+        (None, Some(_), None) => {
+            return Err(D::Error::custom(
+                "data matcher: `value` requires `op`",
+            ));
+        }
+        (None, None, None) => {
+            return Err(D::Error::custom(
+                "data matcher: missing `op` (or one of `eq`, `gte`, `lte`)",
+            ));
+        }
+    };
+
+    let pointer = raw.pointer.unwrap_or_default();
+
+    if op == "exists" {
+        if value.is_some() {
+            return Err(D::Error::custom(
+                "data matcher: `exists` operator does not take a value",
+            ));
+        }
+        return Ok(DataMatcher {
+            pointer,
+            op,
+            value: String::new(),
+        });
+    }
+
+    let Some(value) = value else {
+        return Err(D::Error::custom(format!(
+            "data matcher: operator `{op}` requires a `value`"
+        )));
+    };
+
+    Ok(DataMatcher {
+        pointer,
+        op,
+        value,
+    })
+}
+
+/// Internal helper trait adding a `matches` method to [`DataMatcher`].
+///
+/// This exists only to attach the method to the re-exported config type, so
+/// it is deliberately private to this crate.
+trait DataMatcherExt {
+    /// Does `data` satisfy this matcher?
+    fn matches(&self, data: &Value) -> bool;
+}
+
+impl DataMatcherExt for DataMatcher {
+    /// Does `data` satisfy this matcher?
+    fn matches(&self, data: &Value) -> bool {
+        let Some(target) = resolve_pointer(data, &self.pointer) else {
+            return false;
+        };
+        compare_scval(target, &self.op, &self.value)
+    }
+}
+
+/// Resolve an RFC 6901 JSON pointer against `value`. An empty pointer returns
+/// the whole value. Returns `None` when any segment is missing.
+fn resolve_pointer<'v>(value: &'v Value, pointer: &str) -> Option<&'v Value> {
+    if pointer.is_empty() {
+        return Some(value);
+    }
+    let mut current = value;
+    for raw in pointer.trim_start_matches('/').split('/') {
+        // Unescape RFC 6901: `~1` → `/`, `~0` → `~`.
+        let segment = raw.replace("~1", "/").replace("~0", "~");
+        current = match current {
+            Value::Object(map) => map.get(&segment)?,
+            Value::Array(arr) => arr.get(segment.parse::<usize>().ok()?)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
+/// Extract the inner scalar text of an `ScVal` JSON value, if it is one.
+fn scval_inner_text(value: &Value) -> Option<String> {
+    let scalar = |v: &Value| match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    match value {
+        Value::Object(map) if map.len() == 1 => map.values().next().and_then(scalar),
+        other => scalar(other),
+    }
+}
+
+/// Compare an `ScVal` JSON value against `expected` using `op`.
+///
+/// i128/u128 values (either bare numeric strings or `{"i128": "…"}` /
+/// `{"u128": "…"}` wrappers) are compared as 128-bit integers; everything
+/// else falls back to string comparison.
+fn compare_scval(value: &Value, op: &str, expected: &str) -> bool {
+    // Detect a 128-bit integer ScVal and compare numerically.
+    let int_text = match value {
+        Value::Object(map) if map.len() == 1 => {
+            if let Some((k, v)) = map.iter().next() {
+                if (k == "i128" || k == "u128") && v.is_string() {
+                    v.as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(text) = int_text {
+        if let (Ok(lhs), Ok(rhs)) = (text.parse::<i128>(), expected.parse::<i128>()) {
+            return match op {
+                "eq" => lhs == rhs,
+                "gte" => lhs >= rhs,
+                "lte" => lhs <= rhs,
+                _ => false,
+            };
+        }
+        // Fall through to string comparison if parsing fails.
+    }
+
+    let Some(actual) = scval_inner_text(value) else {
+        // Non-scalar: compare compact JSON for `eq` only.
+        return op == "eq" && value.to_string() == expected;
+    };
+    match op {
+        "eq" => actual == expected,
+        "gte" => compare_ordered(&actual, expected) != Ordering::Less,
+        "lte" => compare_ordered(&actual, expected) != Ordering::Greater,
+        _ => false,
+    }
+}
+
+/// Order two strings numerically when both parse as integers, else lexically.
+fn compare_ordered(a: &str, b: &str) -> Ordering {
+    if let (Ok(x), Ok(y)) = (a.parse::<i128>(), b.parse::<i128>()) {
+        x.cmp(&y)
+    } else {
+        a.cmp(b)
+    }
+}
 
 // `AlertBatch` lives in the `payload` submodule and is re-exported from the
 // crate root.
@@ -961,6 +1178,151 @@ impl RuleOverrides for txwatch_config::RuleEntry {
     fn severity(&self) -> Option<&txwatch_config::Severity> {
         self.severity.as_ref()
     }
+}
+
+/// Every `AlertRule` variant, in declaration order.
+///
+/// This list is exhaustive: adding a new variant to [`AlertRule`] breaks the
+/// match in [`all_rule_types`] until it is listed here, so the canonical set of
+/// rule-type names can never go stale.
+const ALL_RULE_VARIANTS: &[AlertRule] = &[
+    AlertRule::AnyTransaction,
+    AlertRule::TransactionFailed,
+    AlertRule::LargeTransfer {
+        threshold_stroops: 0,
+        threshold_xlm: None,
+        direction: "any",
+    },
+    AlertRule::FunctionCalled {
+        function_name: String::new(),
+        match_mode: FunctionMatchMode::Exact,
+        args: Vec::new(),
+    },
+    AlertRule::AdminFunctionCalled {
+        function_names: Vec::new(),
+    },
+    AlertRule::HighFee {
+        threshold_stroops: 0,
+        threshold_xlm: None,
+        computed_threshold_stroops: 0,
+    },
+    AlertRule::SourceAccount {
+        mode: txwatch_config::SourceAccountMode::In,
+        field: txwatch_config::SourceAccountField::Source,
+        accounts: Vec::new(),
+        alert_unless: Vec::new(),
+        allow: Vec::new(),
+        deny: Vec::new(),
+    },
+    AlertRule::Memo {
+        memo_type: None,
+        equals: None,
+        prefix: None,
+    },
+    AlertRule::All { rules: Vec::new() },
+    AlertRule::Any { rules: Vec::new() },
+    AlertRule::Not {
+        rule: Box::new(RuleEntry {
+            rule: AlertRule::AnyTransaction,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        }),
+    },
+    AlertRule::NoActivity { minutes: 0 },
+    AlertRule::EventEmitted {
+        topic: String::new(),
+        topics: Vec::new(),
+        data: Vec::new(),
+    },
+    AlertRule::ContractUpgraded,
+    AlertRule::Rate {
+        count: 0,
+        window_seconds: 0,
+        rule: Box::new(RuleEntry {
+            rule: AlertRule::AnyTransaction,
+            enabled: true,
+            webhook_url: None,
+            webhook_secret: None,
+            severity: None,
+        }),
+    },
+];
+
+/// The canonical list of rule-type names accepted in `rule_types` filters.
+///
+/// Generated from [`AlertRule`] so it cannot drift from the enum: the
+/// exhaustive match below fails to compile when a new variant is added.
+pub fn all_rule_types() -> Vec<&'static str> {
+    ALL_RULE_VARIANTS
+        .iter()
+        .map(|rule| match rule {
+            AlertRule::AnyTransaction => rule.rule_type(),
+            AlertRule::TransactionFailed => rule.rule_type(),
+            AlertRule::LargeTransfer { .. } => rule.rule_type(),
+            AlertRule::FunctionCalled { .. } => rule.rule_type(),
+            AlertRule::AdminFunctionCalled { .. } => rule.rule_type(),
+            AlertRule::HighFee { .. } => rule.rule_type(),
+            AlertRule::SourceAccount { .. } => rule.rule_type(),
+            AlertRule::Memo { .. } => rule.rule_type(),
+            AlertRule::All { .. } => rule.rule_type(),
+            AlertRule::Any { .. } => rule.rule_type(),
+            AlertRule::Not { .. } => rule.rule_type(),
+            AlertRule::NoActivity { .. } => rule.rule_type(),
+            AlertRule::EventEmitted { .. } => rule.rule_type(),
+            AlertRule::ContractUpgraded => rule.rule_type(),
+            AlertRule::Rate { .. } => rule.rule_type(),
+        })
+        .collect()
+}
+
+/// Is `name` a valid rule-type name (as accepted in `rule_types` filters)?
+pub fn is_valid_rule_type(name: &str) -> bool {
+    all_rule_types().iter().any(|t| *t == name)
+}
+
+/// Suggest the closest valid rule-type name to `name`, if one is close enough.
+///
+/// Used to turn a misspelled `rule_types` entry into an actionable warning
+/// instead of silently dropping alerts.
+pub fn suggest_rule_type(name: &str) -> Option<&'static str> {
+    let candidates = all_rule_types();
+    let lower = name.to_ascii_lowercase();
+    // Exact case-insensitive match first.
+    if let Some(exact) = candidates
+        .iter()
+        .copied()
+        .find(|c| c.to_ascii_lowercase() == lower)
+    {
+        return Some(exact);
+    }
+    let mut best: Option<(usize, &'static str)> = None;
+    for candidate in candidates {
+        let dist = levenshtein(&lower, &candidate.to_ascii_lowercase());
+        let threshold = (candidate.len() / 2).max(2);
+        if dist <= threshold && best.is_none_or(|(b, _)| dist < b) {
+            best = Some((dist, candidate));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+/// Levenshtein edit distance between two strings (by `char`).
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 // NOTE: When adding a new AlertRule variant, update both `eval_rule()` in this
@@ -4471,6 +4833,24 @@ mod suppressor_tests {
     }
 
     #[test]
+    fn event_emitted_data_matcher_documented_shorthand() {
+        // Issue #591: the documented `eq`/`gte`/`lte` form must parse and match.
+        let tx = make_tx(true, &[], None).with_events(vec![transfer_event()]);
+        let rule = |json: &str| {
+            let m: DataMatcher = serde_json::from_str(json).unwrap();
+            AlertRule::EventEmitted {
+                topic: "transfer".into(),
+                topics: vec![],
+                data: vec![m],
+            }
+        };
+        assert_eq!(run(&[rule(r#"{"pointer": "", "gte": "1000"}"#)], &tx).len(), 1);
+        assert!(run(&[rule(r#"{"pointer": "", "gte": "1001"}"#)], &tx).is_empty());
+        assert_eq!(run(&[rule(r#"{"pointer": "", "eq": "1000"}"#)], &tx).len(), 1);
+        assert!(run(&[rule(r#"{"pointer": "", "lte": "999"}"#)], &tx).is_empty());
+    }
+
+    #[test]
     fn data_matcher_pointer_and_integer_compare() {
         let data = serde_json::json!({"amount": {"i128": "10000000000"}});
         assert!(DataMatcher {
@@ -4491,6 +4871,67 @@ mod suppressor_tests {
             value: "1".into(),
         }
         .matches(&data));
+    }
+
+    // ── Issue #591: documented `eq`/`gte`/`lte` data matcher syntax ──────────
+
+    #[test]
+    fn data_matcher_accepts_documented_shorthand() {
+        let eq: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "eq": "1000"}"#).unwrap();
+        assert_eq!(eq.pointer, "/amount");
+        assert_eq!(eq.op, "eq");
+        assert_eq!(eq.value, "1000");
+
+        let gte: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "gte": "1000"}"#).unwrap();
+        assert_eq!(gte.op, "gte");
+        assert_eq!(gte.value, "1000");
+
+        let lte: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "lte": "1000"}"#).unwrap();
+        assert_eq!(lte.op, "lte");
+        assert_eq!(lte.value, "1000");
+    }
+
+    #[test]
+    fn data_matcher_accepts_canonical_form_and_exists() {
+        let canonical: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "op": "gte", "value": "1000"}"#)
+                .unwrap();
+        assert_eq!(canonical.op, "gte");
+        assert_eq!(canonical.value, "1000");
+
+        let exists: DataMatcher =
+            serde_json::from_str(r#"{"pointer": "/amount", "op": "exists"}"#).unwrap();
+        assert_eq!(exists.op, "exists");
+        assert_eq!(exists.value, "");
+    }
+
+    #[test]
+    fn data_matcher_rejects_conflicting_and_unknown_forms() {
+        // Both canonical and shorthand.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "op": "eq", "value": "1", "eq": "1"}"#
+        )
+        .is_err());
+        // Two shorthands.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "eq": "1", "gte": "1"}"#
+        )
+        .is_err());
+        // Unknown key.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "gt": "1"}"#
+        )
+        .is_err());
+        // Missing operator.
+        assert!(serde_json::from_str::<DataMatcher>(r#"{"pointer": "/a"}"#).is_err());
+        // `exists` with a value.
+        assert!(serde_json::from_str::<DataMatcher>(
+            r#"{"pointer": "/a", "op": "exists", "value": "1"}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -4767,6 +5208,45 @@ mod suppressor_tests {
     #[test]
     fn contract_upgraded_label_is_stable() {
         assert_eq!(rule_label(&AlertRule::ContractUpgraded), "ContractUpgraded");
+    }
+
+    // ── Issue #597: rule_types validation ─────────────────────────────────────
+
+    #[test]
+    fn all_rule_types_matches_expected_variants() {
+        let mut types = all_rule_types();
+        types.sort_unstable();
+        let mut expected = vec![
+            "AdminFunctionCalled",
+            "All",
+            "Any",
+            "AnyTransaction",
+            "ContractUpgraded",
+            "EventEmitted",
+            "FunctionCalled",
+            "HighFee",
+            "LargeTransfer",
+            "Memo",
+            "NoActivity",
+            "Not",
+            "Rate",
+            "SourceAccount",
+            "TransactionFailed",
+        ];
+        expected.sort_unstable();
+        assert_eq!(types, expected);
+    }
+
+    #[test]
+    fn rule_type_validation_accepts_valid_and_rejects_typos() {
+        for name in all_rule_types() {
+            assert!(is_valid_rule_type(name), "{name} should be valid");
+        }
+        assert!(!is_valid_rule_type("LargeTransfr"));
+        assert_eq!(suggest_rule_type("LargeTransfr"), Some("LargeTransfer"));
+        assert_eq!(suggest_rule_type("largetransfer"), Some("LargeTransfer"));
+        assert_eq!(suggest_rule_type("TransactionFaild"), Some("TransactionFailed"));
+        assert_eq!(suggest_rule_type("completely unrelated"), None);
     }
 
     // ── Issue #49: cooldowns ──────────────────────────────────────────────────
