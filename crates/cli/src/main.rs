@@ -162,6 +162,11 @@ enum Command {
         /// are also passed.
         #[arg(long, value_enum, default_value = "text")]
         format: OutputFormat,
+
+        /// Treat mTLS key permission warnings (e.g. a group-readable key) as
+        /// validation errors instead of warnings
+        #[arg(long)]
+        strict_key_permissions: bool,
     },
 
     /// Send a test webhook payload to a URL and exit
@@ -367,9 +372,10 @@ async fn main() -> Result<()> {
             format: OutputFormat::Json,
             check_webhooks,
             check_horizon,
+            strict_key_permissions,
         } => {
-            let cfg = match AppConfig::from_file(&required_config(&cli.config)?) {
-                Ok(cfg) => cfg,
+            let (cfg, warnings) = match load_config_with_warnings(&cli, strict_key_permissions) {
+                Ok(result) => result,
                 Err(e) => {
                     let error = serde_json::json!({ "valid": false, "error": format!("{:#}", e) });
                     println!("{}", serde_json::to_string_pretty(&error)?);
@@ -377,6 +383,11 @@ async fn main() -> Result<()> {
                 }
             };
             let mut summary = config_summary_json(&cfg);
+            if !warnings.is_empty() {
+                summary["warnings"] = serde_json::Value::from(warnings.clone());
+            }
+            // #598: surface rules that no destination will ever deliver.
+            summary["undeliverable_rules"] = serde_json::Value::from(undeliverable_rule_findings_json(&cfg));
             // #474: run every requested check, then print once and set the exit
             // code, so a failing webhook check never suppresses horizon results.
             let mut any_failed = false;
@@ -482,12 +493,23 @@ async fn main() -> Result<()> {
         Command::Validate {
             check_webhooks,
             check_horizon,
+            strict_key_permissions,
             ..
         } => {
-            let cfg = load_config(&cli)?;
+            let (cfg, warnings) = load_config_with_warnings(&cli, strict_key_permissions)?;
             println!("Config is valid.");
+            for warning in &warnings {
+                println!("  warning: {}", warning);
+            }
             println!("  poll_interval_seconds : {}", cfg.poll_interval_seconds);
             println!("  contracts             : {}", cfg.contracts.len());
+            // #603: state and cursor files resolve relative to the config file.
+            if let Some(state) = cfg.state_file.as_deref() {
+                println!("  state_file            : {}", state);
+            }
+            if let Some(cursor) = cfg.cursor_file.as_deref() {
+                println!("  cursor_file           : {}", cursor);
+            }
             // #410: report how many files each include pattern matched.
             if !cfg.include_matches.is_empty() {
                 println!("  includes              :");
@@ -504,8 +526,19 @@ async fn main() -> Result<()> {
                     );
                 }
             }
+            if !cfg.destinations.is_empty() {
+                println!("  named destinations    : {}", cfg.destinations.len());
+                for (name, destination) in &cfg.destinations {
+                    println!(
+                        "    - {}: {}",
+                        name,
+                        describe_destination(destination)
+                    );
+                }
+            }
             println!();
             for c in &cfg.contracts {
+                // #604: custom networks report their configured name.
                 println!(
                     "  [{network}] {label}{disabled}",
                     network = c.network.display_name(),
@@ -517,6 +550,12 @@ async fn main() -> Result<()> {
                 println!("    webhooks     : {}", destinations.len());
                 for destination in &destinations {
                     println!("      - {}", describe_destination(destination));
+                }
+                if !c.destination_names.is_empty() {
+                    println!(
+                        "    destination refs : {}",
+                        c.destination_names.join(", ")
+                    );
                 }
                 println!(
                     "    interval     : {}s{}",
@@ -537,6 +576,19 @@ async fn main() -> Result<()> {
                         println!("    explorer     : {}/contract/{}", explorer, c.contract_id)
                     }
                     None => println!("    explorer     : none"),
+                }
+            }
+
+            // #598: warn about rules that no destination will ever deliver.
+            let undeliverable = undeliverable_rule_findings(&cfg);
+            if !undeliverable.is_empty() {
+                println!();
+                println!("Warnings:");
+                for finding in &undeliverable {
+                    println!(
+                        "  [{}] rule '{}' will never be delivered: {}",
+                        finding.contract, finding.rule, finding.reason
+                    );
                 }
             }
 
@@ -986,6 +1038,7 @@ async fn main() -> Result<()> {
                         .with_context(|| format!("failed to write '{}'", tmp.display()))?;
                     fs::rename(&tmp, cursor_path)
                         .with_context(|| format!("failed to replace '{}'", cursor_file))?;
+                    println!("Updated cursor for '
                     println!("Updated cursor for '{}' (key: {}) to: {}", contract_label, key, new_cursor);
                 }
                 CursorsAction::Reset { contract: contract_label } => {
@@ -1067,7 +1120,10 @@ async fn main() -> Result<()> {
             metrics_addr,
         } => {
             let config_path = required_config(&cli.config)?;
-            let cfg = load_config(&cli)?;
+            let (cfg, warnings) = load_config_with_warnings(&cli, false)?;
+            for warning in &warnings {
+                warn!(warning = %warning, "config warning");
+            }
             // An explicit --concurrency wins; otherwise use the config value.
             let concurrency = match concurrency {
                 Some(n) => n.max(1),
@@ -1644,6 +1700,9 @@ fn reload_config(path: &Path, horizon_url: Option<&str>) -> Option<AppConfig> {
     match AppConfig::from_file(path) {
         Ok(mut cfg) => {
             warn_empty_include_globs(&cfg);
+            for warning in cfg.warnings() {
+                warn!(warning = %warning, "config warning");
+            }
             if let Some(url) = horizon_url {
                 let url = url.trim_end_matches('/');
                 for c in &mut cfg.contracts {
@@ -1721,6 +1780,13 @@ fn warn_empty_include_globs(cfg: &AppConfig) {
 
 /// Load the config and apply `--horizon-url`, if given, to every contract.
 fn load_config(cli: &Cli) -> Result<AppConfig> {
+    Ok(load_config_with_warnings(cli, false)?.0)
+}
+
+/// Load the config, apply `--horizon-url` if given, and return the config
+/// together with its non-fatal warnings. When `strict_key_permissions` is set,
+/// mTLS key permission warnings are promoted to validation errors.
+fn load_config_with_warnings(cli: &Cli, strict_key_permissions: bool) -> Result<(AppConfig, Vec<String>)> {
     let mut cfg = AppConfig::from_file(&required_config(&cli.config)?)?;
     warn_empty_include_globs(&cfg);
     if let Some(url) = &cli.horizon_url {
@@ -1729,7 +1795,24 @@ fn load_config(cli: &Cli) -> Result<AppConfig> {
             c.horizon_base_url_override = Some(url.to_string());
         }
     }
-    Ok(cfg)
+    let warnings = cfg.warnings();
+    if strict_key_permissions {
+        let key_warnings: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.to_ascii_lowercase().contains("permission"))
+            .collect();
+        if !key_warnings.is_empty() {
+            bail!(
+                "strict key permission check failed: {}",
+                key_warnings
+                    .iter()
+                    .map(|w| w.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+        }
+    }
+    Ok((cfg, warnings))
 }
 
 /// The Horizon base URL actually used to poll `contract`: the per-contract
@@ -1846,8 +1929,18 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
                 "rules": rules,
                 "horizon_url": horizon_url,
                 "explorer_url": c.network.explorer_base_url().map(|e| format!("{}/contract/{}", e, c.contract_id)),
+                "destination_names": c.destination_names,
                 "webhooks": c.destinations().iter().map(destination_summary_json).collect::<Vec<_>>(),
             })
+        })
+        .collect();
+    let named_destinations: Vec<_> = cfg
+        .destinations
+        .iter()
+        .map(|(name, destination)| {
+            let mut summary = destination_summary_json(destination);
+            summary["name"] = serde_json::Value::from(name.clone());
+            summary
         })
         .collect();
     // #410: each include pattern with the number of files it matched.
@@ -1880,24 +1973,124 @@ fn config_summary_json(cfg: &AppConfig) -> serde_json::Value {
         "max_pages_per_cycle": cfg.max_pages_per_cycle,
         "concurrency": cfg.concurrency,
         "readiness_policy": cfg.readiness_policy,
+        "destinations": named_destinations,
         "contracts": contracts,
     })
+}
+
+/// A rule that no destination will ever deliver (#598).
+struct UndeliverableRule {
+    contract: String,
+    rule: String,
+    reason: String,
+}
+
+/// Check each enabled rule of each enabled contract against each destination
+/// and report rules that no destination will ever deliver (#598). A rule with
+/// no severity is skipped by any destination that sets `min_severity`, and a
+/// rule whose type is not in a destination's `rule_types` is filtered out too.
+fn undeliverable_rule_findings(cfg: &AppConfig) -> Vec<UndeliverableRule> {
+    let mut findings = Vec::new();
+    for contract in &cfg.contracts {
+        if !contract.enabled {
+            continue;
+        }
+        let destinations = contract.destinations();
+        if destinations.is_empty() {
+            continue;
+        }
+        for entry in &contract.rules {
+            if !entry.enabled {
+                continue;
+            }
+            let rule_label = entry.rule.label();
+            let rule_type = rule_type_name(&entry.rule);
+            let mut reasons = Vec::new();
+            let mut deliverable = false;
+            for destination in &destinations {
+                let mut excluded_by = Vec::new();
+                if let Some(min) = &destination.min_severity {
+                    match &entry.severity {
+                        None => excluded_by.push(format!(
+                            "destination '{}' requires min_severity = \"{}\" but the rule sets no severity",
+                            destination.url, min
+                        )),
+                        Some(severity) if severity < min => excluded_by.push(format!(
+                            "destination '{}' requires min_severity = \"{}\" but the rule severity is \"{}\"",
+                            destination.url, min, severity
+                        )),
+                        Some(_) => {}
+                    }
+                }
+                if !destination.rule_types.is_empty()
+                    && !destination
+                        .rule_types
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(rule_type))
+                {
+                    excluded_by.push(format!(
+                        "destination '{}' only accepts rule_types [{}]",
+                        destination.url,
+                        destination.rule_types.join(", ")
+                    ));
+                }
+                if excluded_by.is_empty() {
+                    deliverable = true;
+                    break;
+                }
+                reasons.extend(excluded_by);
+            }
+            if !deliverable {
+                findings.push(UndeliverableRule {
+                    contract: contract.label.clone(),
+                    rule: rule_label.to_string(),
+                    reason: reasons.join("; "),
+                });
+            }
+        }
+    }
+    findings
+}
+
+/// The serialized rule type name (e.g. "AnyTransaction") used to match a
+/// destination's `rule_types` filter.
+fn rule_type_name(rule: &txwatch_rules::Rule) -> String {
+    serde_json::to_value(rule)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// `validate --format json` entries for undeliverable rules (#598).
+fn undeliverable_rule_findings_json(cfg: &AppConfig) -> Vec<serde_json::Value> {
+    undeliverable_rule_findings(cfg)
+        .into_iter()
+        .map(|finding| {
+            serde_json::json!({
+                "contract": finding.contract,
+                "rule": finding.rule,
+                "reason": finding.reason,
+            })
+        })
+        .collect()
 }
 
 /// One-line description of a destination for `validate`. Secrets and routing
 /// keys are shown only as set/none and header values are redacted.
 fn describe_destination(destination: &WebhookDestination) -> String {
-    let mut parts = vec![
-        format!("format: {}", destination.format),
-        format!(
-            "secret: {}",
-            if destination.secret.is_some() {
-                "set"
-            } else {
-                "none"
-            }
-        ),
-    ];
+    let mut parts = Vec::new();
+    if let Some(name) = destination.name.as_deref() {
+        parts.push(format!("name: {}", name));
+    }
+    parts.push(format!("format: {}", destination.format));
+    parts.push(format!(
+        "secret: {}",
+        if destination.secret.is_some() {
+            "set"
+        } else {
+            "none"
+        }
+    ));
     if !destination.headers.is_empty() {
         parts.push(format!(
             "headers: {}",
@@ -1926,7 +2119,7 @@ fn destination_summary_json(destination: &WebhookDestination) -> serde_json::Val
         .iter()
         .map(|(name, _)| (name.to_owned(), serde_json::Value::from(REDACTED)))
         .collect();
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "url": destination.url,
         "format": destination.format,
         "secret_set": destination.secret.is_some(),
@@ -1935,7 +2128,11 @@ fn destination_summary_json(destination: &WebhookDestination) -> serde_json::Val
         "mtls_set": destination.client_cert.is_some(),
         "min_severity": destination.min_severity,
         "rule_types": destination.rule_types,
-    })
+    });
+    if let Some(name) = destination.name.as_deref() {
+        summary["name"] = serde_json::Value::from(name);
+    }
+    summary
 }
 
 /// Every `WebhookFormat` variant name, in declaration order, for help and
@@ -2377,5 +2574,76 @@ mod cursors_lock_tests {
         std::fs::write(txwatch_poller::state_lock_path(&state), "424242\n").unwrap();
         let lock = cursors_state_lock(Some(&state), false).unwrap();
         assert!(lock.is_some_and(|l| l.is_held()));
+    }
+}
+
+#[cfg(test)]
+mod key_permission_warning_tests {
+    use super::*;
+
+    /// #593: a group-readable (0640) mTLS key must only warn, not fail validation.
+    #[cfg(unix)]
+    #[test]
+    fn group_readable_key_is_a_warning_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "txwatch_cli_keyperm_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let key_path = dir.join("client.key");
+        fs::write(&key_path, "dummy-key").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let cert_path = dir.join("client.crt");
+        fs::write(&cert_path, "dummy-cert").unwrap();
+
+        let config_path = dir.join("txwatch.toml");
+        let toml = format!(
+            r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label = "Test"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+network = "testnet"
+webhook_url = "https://example.com/hook"
+
+[contracts.webhooks.mtls]
+client_cert = "{}"
+client_key = "{}"
+"#,
+            cert_path.display(),
+            key_path.display()
+        );
+        fs::write(&config_path, toml).unwrap();
+
+        let cli = Cli::parse_from([
+            "txwatch",
+            "--config",
+            config_path.to_str().unwrap(),
+            "validate",
+        ]);
+
+        // Default: warnings only, config still loads.
+        let (cfg, warnings) = load_config_with_warnings(&cli, false).unwrap();
+        assert_eq!(cfg.contracts.len(), 1);
+        assert!(
+            warnings.iter().any(|w| w.to_ascii_lowercase().contains("permission")),
+            "expected a key permission warning, got: {:?}",
+            warnings
+        );
+
+        // Strict mode: the same warning becomes an error.
+        let err = load_config_with_warnings(&cli, true).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("permission"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
