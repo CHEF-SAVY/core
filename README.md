@@ -205,6 +205,10 @@ Commands:
   test-webhook --url <URL>       Send a test payload to a webhook URL and exit
   replay --contract <label> --tx <hash> [--send]
                                  Evaluate a contract's rules against one transaction
+  backtest --contract <label> --from <ledger> --to <ledger> [--format text|json]
+                                 Count what a contract's rules would have alerted on in a ledger range
+  init [--cursor-file <path> | --no-cursor-file]
+                                 Write a starter config (prompts for anything not passed)
   init                           Write a starter config (prompts for anything not passed)
   status [--format text|json] [--stale-after <SECONDS>]
                                  Show each contract's cursor, last poll, incidents and cooldowns
@@ -220,12 +224,20 @@ or `txwatch completions zsh > "${fpath[1]}/_txwatch"`, and the man page with
 Start a new config with `txwatch init --contract-id C... --network testnet --webhook-url https://...`
 (add `--output <path>`, default `txwatch.toml`). Any value not passed as a flag is prompted for.
 The generated file is validated before it's written, and an existing file is only replaced with
-`--force`.
+`--force`. The starter config sets `cursor_file` to `<name>-cursors.json` next to the output file,
+so `watch` resumes where it stopped after a restart; pass `--cursor-file <path>` to choose another
+location or `--no-cursor-file` to leave it unset (every start then begins at "now").
 
 `replay` fetches a historical transaction and its operations from Horizon, runs the named
 contract's rules against it and prints every matched rule with its webhook payload, so rule authors
 can check "would my rules have fired for transaction X?". Nothing is sent unless `--send` is given.
 
+`backtest --contract <label> --from <ledger> --to <ledger>` replays every transaction of the
+contract in that (inclusive) ledger range through its rules and prints, per rule, how many
+transactions matched, how many alerts would have been sent and how many were suppressed by
+cooldowns. Cooldowns, `Rate` windows and `NoActivity` gaps are evaluated in ledger time, so the
+result shows what the rules would have done live. Nothing is ever delivered. `--format json` prints
+the report as JSON for scripts.
 `status` reads the state file (`state_file`, else `cursor_file`) and shows, per contract, the saved
 cursor and its ledger, when it last polled successfully and how long ago, open `NoActivity`
 incidents and rules inside their cooldown window. It does not take the state lock, so it works
@@ -243,7 +255,9 @@ for every contract (for example a private Horizon instance).
 `watch --once` runs a single poll cycle, delivers any alerts, saves cursors to `cursor_file` (if
 configured) and exits, for use from cron, CI jobs or serverless schedulers. It exits `1` if any
 contract poll or webhook delivery failed, `0` otherwise. Set `cursor_file` so each run picks up
-where the previous one stopped; without it every run starts from `now`.
+where the previous one stopped; without it every run starts from `now`. A SIGTERM or Ctrl-C during
+`--once` stops after the transaction being processed, saves cursors and state up to that point and
+exits `75` (`EX_TEMPFAIL`), so the next run resumes without skipping or repeating alerts.
 The config path comes from `--config`, else the `TXWATCH_CONFIG` environment variable, else
 `./txwatch.toml`. TxWatch exits with an error if that file does not exist.
 
@@ -453,7 +467,10 @@ This serves `GET /metrics` (Prometheus text format), `GET /healthz` (process ali
 `txwatch_webhook_deliveries_total` (`contract`, `format`, `destination`, `outcome`; `destination`
 is the destination's index, never its URL), the Horizon request latency histogram, the webhook
 delivery latency histogram `txwatch_webhook_delivery_duration_seconds` (`format`, `outcome`;
-buckets up to 60 s), per-contract freshness gauges, `txwatch_ledger_lag` (ledgers behind
+buckets up to 60 s), the end-to-end alert latency histogram `txwatch_alert_latency_seconds`
+(`contract`, `format`; seconds from the transaction's ledger close to successful delivery, buckets
+up to 1 h; replays and synthetic `NoActivity`/summary alerts are not observed), per-contract
+freshness gauges, `txwatch_ledger_lag` (ledgers behind
 Horizon's latest ledger; a warning is logged above `TXWATCH_LEDGER_LAG_WARN_THRESHOLD`,
 default 720), `txwatch_webhook_destination_unhealthy` (`contract`, `destination` index; 1 while a
 destination's last delivery failed after all retries) and `txwatch_build_info`. Config reloads

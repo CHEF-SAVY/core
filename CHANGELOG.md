@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `txwatch backtest --contract <label> --from <ledger> --to <ledger> [--format text|json]` replays a contract's history through its rules and reports matches, alerts and cooldown suppressions per rule, evaluating cooldowns, `Rate` and `NoActivity` in ledger time. Nothing is delivered. Library users get `txwatch_poller::backtest` (#637).
+- `txwatch_alert_latency_seconds{contract,format}` histogram (metrics feature): seconds from a transaction's ledger close to successful webhook delivery, with a p50/p95/p99 panel in the Grafana dashboard (#642).
+- `txwatch init --cursor-file <path>` / `--no-cursor-file` (#636).
+- `txwatch_poller::run_once_until` runs one cycle that stops early when a stop signal fires (#635).
 - `txwatch status [--format json] [--stale-after SECONDS]` shows each contract's cursor, ledger, last successful poll and its age, open `NoActivity` incidents and active cooldowns from the state file, without taking the lock, and exits 1 when a contract is stale. The state file gains a `polled_at` map (Unix seconds per contract), written at most once a minute per contract; older files load unchanged (#638).
 - `readiness_include_webhooks = true` makes `/readyz` fail while any webhook destination is unhealthy (#639).
 - Config reload metrics (#641): `txwatch_config_reloads_total{outcome="success"|"failure"}`, `txwatch_config_last_reload_success_timestamp_seconds`, and `txwatch_config_out_of_sync`, which stays at 1 while a rejected reload leaves the previous config running. A `TxWatchConfigReloadFailed` alert rule is added to `deploy/prometheus/txwatch-alerts.yml` (and the Helm chart's PrometheusRule).
@@ -45,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `txwatch init` writes `cursor_file = "<name>-cursors.json"` next to the generated config by default, so a restarted `watch` resumes instead of starting from "now" (#636).
+- `watch --once` installs its SIGTERM/Ctrl-C handlers before polling: a signal stops the cycle after the current transaction, saves cursors and state, and exits 75 instead of being killed mid-cycle and losing progress (#635).
 - **Logs are now written to stderr instead of stdout** (#632). Command output such as `validate --format json`, `schema` and `replay` is no longer mixed with log lines, so it can be parsed safely. If you collect logs by redirecting stdout (`txwatch watch > txwatch.log`), redirect stderr instead (`2> txwatch.log` or `> txwatch.log 2>&1`). `--log-format` is unchanged. Docker and systemd capture both streams, so no change is needed there.
 - `evaluate()` now accepts `&EvalContext` and an optional `&WarningSuppressor` instead of five positional string arguments and no suppressor (#59, #60).
 - `WatchedContract::collect_errors` and `AppConfig::validate` now collect all validation errors before returning instead of stopping at the first failure (#60).
