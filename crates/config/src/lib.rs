@@ -2,6 +2,12 @@
 #![deny(clippy::unwrap_used)]
 #![deny(clippy::expect_used)]
 
+mod network;
+mod rules;
+
+pub use network::{CustomNetwork, Network};
+pub use rules::{Severity, MAX_COMPOSITE_DEPTH};
+
 use anyhow::{anyhow, bail, Context, Result};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -89,6 +95,7 @@ fn validate_poll_interval(value: u64, field: &str) -> Result<()> {
 
 // ── Network ───────────────────────────────────────────────────────────────────
 
+// `Network` and `CustomNetwork` are defined in `network.rs` and re-exported above.
 /// The Stellar network a contract lives on: one of the public networks by name
 /// (`network = "testnet"`), or a custom / local network such as
 /// `stellar/quickstart --local` given as an inline table
@@ -282,27 +289,7 @@ impl fmt::Display for Network {
 
 // ── AlertRule ─────────────────────────────────────────────────────────────────
 
-/// Maximum nesting depth for composite rules (All / Any / Not).
-pub const MAX_COMPOSITE_DEPTH: usize = 5;
-
-/// Allowed severity levels for alert rules, ordered from least to most severe.
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-pub enum Severity {
-    Info,
-    Warning,
-    Critical,
-}
-
-impl fmt::Display for Severity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Severity::Info => f.write_str("info"),
-            Severity::Warning => f.write_str("warning"),
-            Severity::Critical => f.write_str("critical"),
-        }
-    }
-}
+// `Severity` and `MAX_COMPOSITE_DEPTH` are defined in `rules.rs` and re-exported above.
 
 /// A validated Stellar G-address (56 chars, starts with 'G') or muxed
 /// M-address (69 chars, starts with 'M').
@@ -3911,6 +3898,7 @@ mod tests {
         }
     }
 
+    // Network-specific tests live in `network.rs`.
     #[test]
     // ── #645: dead-man's-switch heartbeat ────────────────────────────────────
 
@@ -4424,30 +4412,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn custom_networks_are_told_apart_by_horizon_url() {
-        let a = Network::Custom(CustomNetwork {
-            horizon_url: "http://localhost:8000/".to_owned(),
-            explorer_url: None,
-            passphrase: None,
-            rpc_url: None,
-        });
-        let same_as_a = Network::Custom(CustomNetwork {
-            horizon_url: "http://localhost:8000".to_owned(),
-            explorer_url: None,
-            passphrase: None,
-            rpc_url: None,
-        });
-        let b = Network::Custom(CustomNetwork {
-            horizon_url: "http://localhost:9000".to_owned(),
-            explorer_url: None,
-            passphrase: None,
-            rpc_url: None,
-        });
-        assert_eq!(a.cursor_id(), same_as_a.cursor_id());
-        assert_ne!(a.cursor_id(), b.cursor_id());
-        assert_ne!(cursor_key(&a, "CX"), cursor_key(&Network::Testnet, "CX"));
-    }
+    // `custom_networks_are_told_apart_by_horizon_url` lives in `network.rs`.
 
     // ── max_pages_per_cycle ───────────────────────────────────────────────────
 
@@ -6924,137 +6889,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // ── Rule type aliases and labels (#367, #368) ───────────────────────────
-
-    /// `(PascalCase, snake_case, extra TOML body)` for every `AlertRule` variant.
-    const RULE_SPELLINGS: &[(&str, Option<&str>, &str)] = &[
-        ("AnyTransaction", Some("any_transaction"), ""),
-        ("TransactionFailed", Some("transaction_failed"), ""),
-        (
-            "LargeTransfer",
-            Some("large_transfer"),
-            "threshold_xlm = 5\ndirection = \"in\"",
-        ),
-        (
-            "FunctionCalled",
-            Some("function_called"),
-            "function_name = \"withdraw\"\nmatch_mode = \"prefix\"\nargs = [{ index = 0, eq = \"a\" }]",
-        ),
-        (
-            "AdminFunctionCalled",
-            Some("admin_function_called"),
-            "function_names = [\"upgrade\"]",
-        ),
-        ("HighFee", Some("high_fee"), "threshold_stroops = 100"),
-        (
-            "SourceAccount",
-            Some("source_account"),
-            "mode = \"not_in\"\nfield = \"fee_account\"\naccounts = [\"GABC\"]",
-        ),
-        ("All", Some("all"), "rules = [{ type = \"AnyTransaction\" }]"),
-        ("Any", Some("any"), "rules = [{ type = \"AnyTransaction\" }]"),
-        ("Not", Some("not"), "rule = { type = \"AnyTransaction\" }"),
-        ("NoActivity", Some("no_activity"), "minutes = 10"),
-        (
-            "EventEmitted",
-            Some("event_emitted"),
-            "topic = \"transfer\"\ntopics = [\"*\"]",
-        ),
-        ("ContractUpgraded", Some("contract_upgraded"), ""),
-        (
-            "Rate",
-            None,
-            "rule = { type = \"AnyTransaction\" }\ncount = 3\nwindow_seconds = 60",
-        ),
-        ("Memo", None, "memo_type = \"text\"\nprefix = \"inv-\""),
-    ];
-
-    fn parse_alert_rule(type_name: &str, body: &str) -> AlertRule {
-        toml::from_str(&format!("type = \"{}\"\n{}", type_name, body))
-            .unwrap_or_else(|e| panic!("failed to parse {}: {}", type_name, e))
-    }
-
-    #[test]
-    fn every_rule_alias_spelling_round_trips() {
-        for (pascal, snake, body) in RULE_SPELLINGS {
-            let canonical = parse_alert_rule(pascal, body);
-            if let Some(snake) = snake {
-                assert_eq!(
-                    parse_alert_rule(snake, body),
-                    canonical,
-                    "alias {} should parse like {}",
-                    snake,
-                    pascal
-                );
-            }
-            let json = serde_json::to_string(&canonical).unwrap();
-            let back: AlertRule = serde_json::from_str(&json)
-                .unwrap_or_else(|e| panic!("failed to re-parse {}: {}", json, e));
-            assert_eq!(back, canonical, "round trip of {}", pascal);
-        }
-    }
-
-    #[test]
-    fn large_transfer_accepts_threshold_stroops() {
-        let rule = parse_alert_rule("large_transfer", "threshold_stroops = 50000000");
-        assert_eq!(
-            rule,
-            AlertRule::LargeTransfer {
-                threshold_xlm: 5,
-                direction: "any".into(),
-                threshold_stroops: 50_000_000,
-            }
-        );
-        assert!(toml::from_str::<AlertRule>(
-            "type = \"LargeTransfer\"\nthreshold_xlm = 5\nthreshold_stroops = 50000000"
-        )
-        .is_err());
-        assert!(toml::from_str::<AlertRule>("type = \"LargeTransfer\"").is_err());
-    }
-
-    #[test]
-    fn function_called_alias_keeps_match_mode_and_args() {
-        let rule = parse_alert_rule(
-            "function_called",
-            "function_name = \"withdraw\"\nmatch_mode = \"glob\"\nargs = [{ index = 1, eq = \"x\" }]",
-        );
-        assert_eq!(
-            rule,
-            AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-                match_mode: FunctionMatchMode::Glob,
-                args: vec![ArgMatcher {
-                    index: 1,
-                    eq: "x".into()
-                }],
-            }
-        );
-    }
-
-    #[test]
-    fn label_snapshot_covers_every_rule_variant() {
-        let expected = [
-            "AnyTransaction",
-            "TransactionFailed",
-            "LargeTransfer(>=5XLM)",
-            "FunctionCalled(prefix:withdraw)([0]=a)",
-            "AdminFunctionCalled([upgrade])",
-            "HighFee(>=100 stroops)",
-            "SourceAccount(field=fee_account, not_in: [GABC])",
-            "All(AnyTransaction)",
-            "Any(AnyTransaction)",
-            "Not(AnyTransaction)",
-            "NoActivity(10min)",
-            "EventEmitted(transfer, *)",
-            "ContractUpgraded",
-            "Rate(3x AnyTransaction in 60s)",
-            "Memo(text:^inv-)",
-        ];
-        assert_eq!(RULE_SPELLINGS.len(), expected.len());
-        for ((pascal, _, body), want) in RULE_SPELLINGS.iter().zip(expected) {
-            assert_eq!(parse_alert_rule(pascal, body).label(), want);
-        }
-    }
+    // Rule alias/label tests live in `rules.rs`.
 
     #[test]
     fn app_config_default_initialises_every_field() {

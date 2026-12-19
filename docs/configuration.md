@@ -37,6 +37,8 @@ The schema is also available from the CLI with `txwatch schema`. CI verifies tha
 | `max_contracts`               | usize           | no       | `100`   | Maximum number of `[[contracts]]` entries. Must be 1–10000. Raise it only when your Horizon instance (typically your own) can take the extra polling load. |
 | `summary_interval_seconds`    | u64             | no       | `60`    | How often the poller logs a periodic summary line (seconds). Set to `0` to disable the periodic summary entirely. |
 | `readiness_include_webhooks`  | bool            | no       | `false` | Opt-in. When `true`, `/readyz` also reports unhealthy while any webhook destination is persistently failing, not just when Horizon polls fail. See [Readiness and webhook health](#readiness-and-webhook-health). |
+| `readiness_policy`            | string          | no       | `"any"` | How `txwatch watch` decides it is ready for its readiness probe: `"any"` (ready as soon as the process is up), `"first_poll"` (ready after every contract has completed one poll cycle) or `"all_healthy"` (ready only when no contract is in a failing streak). |
+| `include`                     | array of strings | no      | unset   | Paths of additional TOML files to merge into this configuration, relative to the including file. Each file is parsed as a partial config; `contracts` are appended and scalar fields in the including file win. Includes are resolved recursively with a depth limit of 8 and cycles are rejected. |
 
 Unknown top-level keys are rejected.
 
@@ -269,10 +271,6 @@ Each entry defines one watched Soroban contract. At least one entry is required.
 | `contract_id`    | string          | yes      | Stellar contract StrKey (`C…`, 56 characters). The address is fully decoded: characters outside `A–Z2–7` (lowercase, `0`, `1`, `8`, `9`), a non-contract version byte (e.g. a `G…` account) and a bad checksum are each reported as a distinct error. |
 | `network`        | string or table | yes      | `mainnet`, `testnet`, `futurenet`, or a custom network table (see below). |
 | `rules`          | array of tables | yes      | The `[[contracts.rules]]` entries (see below). At least one is required. |
-| `label`          | string          | yes      | Human-readable name shown in logs and alert payloads. Surrounding whitespace is trimmed. Must not be blank, contain control characters (newlines, ANSI escapes, …) or exceed 128 characters; must be unique across contracts, ignoring case. |
-| `contract_id`    | string          | yes      | Stellar contract StrKey (`C…`, 56 characters). The address is fully decoded: characters outside `A–Z2–7` (lowercase, `0`, `1`, `8`, `9`), a non-contract version byte (e.g. a `G…` account) and a bad checksum are each reported as a distinct error. |
-| `network`        | string or table | yes      | `mainnet`, `testnet`, `futurenet`, or a custom network table (see below). |
-| `rules`          | array of tables | yes      | The `[[contracts.rules]]` entries (see below). At least one is required. |
 | `enabled`        | bool            | no       | Default `true`. Set `false` to pause monitoring this contract without removing it. Shown as `(disabled)` in `txwatch validate`. |
 | `webhook_url`    | string          | see below | `http://` or `https://` URL with a host that receives alerts. Shorthand for one destination, described by the `webhook_*` fields below. Required unless `webhooks` has at least one entry. Supports [environment interpolation](#environment-variable-interpolation). |
 | `poll_interval_seconds` | u64      | no       | Polls this contract at its own interval instead of the top-level `poll_interval_seconds`. Same bounds (5–3600). Contracts are scheduled independently; `txwatch validate` prints each contract's effective interval. |
@@ -282,6 +280,9 @@ Each entry defines one watched Soroban contract. At least one entry is required.
 | `webhook_secret` | string          | no       | When set, every webhook POST carries `X-TxWatch-Signature: sha256=<hex HMAC-SHA256 of the body>` **and** the raw secret in `X-TxWatch-Secret`. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`); an unset variable is a startup error. |
 | `webhook_format` | string          | no       | Body shape for `webhook_url`: `txwatch` (default), `slack`, `discord`, `pagerduty`, `teams` or `template`. See [Webhook formats](#webhook-formats). `webhook_format = "template"` requires `webhook_template` or `webhook_template_file`. |
 | `webhook_headers` | table          | no       | Extra HTTP headers for `webhook_url`, e.g. `{ "Authorization" = "Bearer ${TOKEN}" }`. See [Custom headers](#custom-headers). |
+| `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. |
+| `webhook_template` | string       | no       | Inline body template used when `webhook_format = "template"`. Mutually exclusive with `webhook_template_file`. See [Body templates](#body-templates). |
+| `webhook_template_file` | string  | no       | Path to a body template file read at config load, used when `webhook_format = "template"`. Mutually exclusive with `webhook_template`. |
 | `webhook_routing_key` | string     | no       | PagerDuty integration key; required when `webhook_format = "pagerduty"`, rejected otherwise. Supports interpolation. Mutually exclusive with `webhook_routing_key_file`. |
 | `webhook_routing_key_file` | string (path) | no   | Path to a file holding the PagerDuty routing key, read at config load and again on `SIGHUP` reload. One trailing newline is trimmed; an empty file is rejected. Relative paths resolve against the config file's directory. File contents are never printed in errors. Mutually exclusive with `webhook_routing_key`. |
 | `webhooks`       | array of tables | no       | Additional destinations (`[[contracts.webhooks]]`), each with `url`, optional `secret`, `format`, `headers` and `routing_key` (same meaning as the `webhook_*` fields), plus `min_severity`, `rule_types`, `template`/`template_file`, `content_type` (only with `format = "template"`) and `client_cert`/`client_key`/`ca_cert`. See [Multiple destinations](#multiple-destinations). |
@@ -526,9 +527,6 @@ fields that are omitted from a given payload are present as `null` when renderin
 can test them with `{% if source_account %}` or supply a fallback with `{{ severity | default("info") }}`.
 Referencing an unknown variable fails the delivery. The engine is sandboxed: templates cannot read
 files or make network requests.
-`amount_xlm`, `explorer_link`, `horizon_link`, `timestamp_iso`, `alert_id`, ...). Referencing an
-unknown variable fails the delivery. The engine is sandboxed: templates cannot read files or make
-network requests.
 
 The request's `Content-Type` is set by the optional `content_type` field, which is valid only with
 `format = "template"` (setting it on any other format is rejected). It defaults to
@@ -855,6 +853,8 @@ Fires when the nested rule does **not** match (logical NOT).
 type = "Not"
 [contracts.rules.rule]
 type = "TransactionFailed"
+```
+
 ### `Rate`
 Fires when the wrapped `rule` matches at least `count` times within a sliding `window_seconds` window
 for the contract. Unlike `cooldown_seconds`, which only suppresses alerts, `Rate` counts matches and
@@ -1009,7 +1009,6 @@ severity = "critical"
 ```json
 {
   "schema_version":      1,
-  "alert_id":            "a3f1bc20e94d77c1a3f1bc20e94d77c1",
   "alert_id":            "3f2b9c1d8e7a6b5c4d3e2f1a0b9c8d7e",
   "label":               "My Escrow Contract",
   "contract_id":         "CAAA...",
@@ -1110,21 +1109,19 @@ in its own task.
 
 ### Environment variable interpolation
 
-Webhook secrets (`webhook_secret`, `webhooks[].secret`), header values (`webhook_headers`,
-`webhooks[].headers`) and PagerDuty routing keys (`webhook_routing_key`, `webhooks[].routing_key`)
-may reference environment variables anywhere in the value:
-
-| Syntax            | Result |
-|-------------------|--------|
-| `${VAR}`          | Value of `VAR`. An unset variable is a startup error that names the field (never its value). |
-| `${VAR:-default}` | Value of `VAR`, or `default` when `VAR` is unset or empty. |
-| `$${`             | A literal `${`. |
-
-For example `webhook_headers = { "Authorization" = "Bearer ${TOKEN}" }`. Variable names use letters,
-digits and `_` and must not start with a digit.
 These fields may reference environment variables anywhere in the value, so secrets
 such as webhook tokens stay out of the config file:
 
+- `webhook_url`, `webhook_secret`
+- `webhooks[].url`, `webhooks[].secret`
+- `webhook_headers`, `webhooks[].headers` (header values)
+- `webhook_routing_key`, `webhooks[].routing_key`
+- `webhook_template_file`, `webhooks[].template_file`
+- `webhooks[].client_cert`, `webhooks[].client_key`, `webhooks[].ca_cert`
+- rule-level `webhook_url`, `webhook_secret` (inside `All`, `Any`, `Not` nested entries)
+- `soroban_rpc_url`
+- custom network `horizon_url`, `explorer_url`, `passphrase`, `rpc_url`
+- `cursor_file`, `state_file`
 - `webhook_url`, `webhook_secret`, `webhook_secret_file`
 - `webhooks[].url`, `webhooks[].secret`, `webhooks[].secret_file`
 - `webhook_routing_key`, `webhook_routing_key_file`
@@ -1144,7 +1141,7 @@ included in error messages.
 
 | Syntax              | Result |
 |---------------------|--------|
-| `${VAR}`            | Value of `VAR`. An unset variable is a startup error naming the field. |
+| `${VAR}`            | Value of `VAR`. An unset variable is a startup error naming the field (never its value). |
 | `${VAR:-default}`   | Value of `VAR`, or `default` when `VAR` is unset or empty. |
 | `$${`               | A literal `${` (escape). |
 
@@ -1169,6 +1166,9 @@ current `cursor` when a poll returns an empty page.
 
 ## Keeping these tables in sync
 
+The field tables above are maintained by hand. A test in `txwatch-config` checks that every documented
+top-level key is accepted by `AppConfig`, so a key that the parser rejects cannot be documented here.
+When you add or remove a top-level field, update the table above and the test together.
 The field tables above are generated from the descriptions in
 [`txwatch-config.schema.json`](txwatch-config.schema.json), so they cannot drift from the Rust model:
 

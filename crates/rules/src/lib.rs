@@ -5,6 +5,29 @@
 
 //! txwatch-rules evaluates `AlertRule` conditions against enriched Stellar transactions
 //! and constructs structured `AlertPayload` webhook bodies.
+//!
+//! The crate is split into concern-based submodules:
+//!
+//! - [`scval`] — `ScVal` decoding, JSON-pointer matching and topic comparison
+//! - [`payload`] — `AlertPayload` / `AlertBatch` construction and serialisation
+//! - [`evaluate`] — rule evaluation against enriched transactions
+//! - [`trackers`] — stateful cooldown and rate trackers
+//! - [`template`] — webhook body templating
+//!
+//! All public items are re-exported from this crate root, so the public API is
+//! unchanged.
+
+mod evaluate;
+mod payload;
+mod scval;
+mod template;
+mod trackers;
+
+pub use evaluate::*;
+pub use payload::*;
+pub use scval::*;
+pub use template::*;
+pub use trackers::*;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -108,6 +131,8 @@ pub struct ContractEvent {
     pub data: Value,
 }
 
+// `DataMatcher` and the `ScVal` matching helpers live in the `scval` submodule
+// and are re-exported from the crate root.
 /// A single `data` matcher for an `EventEmitted` rule (issue #262).
 ///
 /// `pointer` is an RFC 6901 JSON pointer into the event's decoded `data`
@@ -326,83 +351,8 @@ fn compare_ordered(a: &str, b: &str) -> Ordering {
     }
 }
 
-impl ContractEvent {
-    /// Does this event match an `EventEmitted { topic, topics, data }` rule?
-    ///
-    /// `topic` is compared against topic 0 (any scalar `ScVal`, optionally
-    /// typed with a `type:` prefix such as `address:G…` or `u32:5`). Each
-    /// entry of `topics` is compared positionally against topics 1..
-    /// (`"*"` matches anything). Every `data` matcher must also match.
-    pub fn matches(&self, topic: &str, topics: &[String], data: &[DataMatcher]) -> bool {
-        let Some(first) = self.topics.first() else {
-            return false;
-        };
-        if !topic_value_matches(first, topic) {
-            return false;
-        }
-        let topics_ok = topics.iter().enumerate().all(|(i, pattern)| {
-            pattern == EVENT_TOPIC_WILDCARD
-                || self
-                    .topics
-                    .get(i + 1)
-                    .is_some_and(|value| topic_value_matches(value, pattern))
-        });
-        topics_ok && data.iter().all(|m| m.matches(&self.data))
-    }
-}
-
-/// Compare a topic's compact JSON rendering against `pattern`. A topic is
-/// compared once per event, so the allocation is not worth avoiding.
-#[allow(clippy::cmp_owned)]
-fn cmp_rendered(value: &Value, pattern: &str) -> bool {
-    value.to_string() == pattern
-}
-
-// Compare one `ScVal` topic against a config pattern (issue #263).
-//
-// A pattern may be typed with a `type:` prefix (`address:`, `u32:`, `i128:`,
-// `symbol:`, `string:`, `bytes:`, `bool:`, …) to constrain the ScVal variant,
-// or bare to match any scalar's inner text. Non-scalar topics match their
-// compact JSON rendering.
-fn topic_value_matches(value: &Value, pattern: &str) -> bool {
-    // Typed pattern: `type:rest`, where `type` is a bare ScVal type name. A
-    // JSON rendering such as `{"vec":[...]}` also contains ':' but is not one.
-    let typed = pattern.split_once(':').filter(|(ty, _)| {
-        !ty.is_empty() && ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    });
-    if let Some((ty, rest)) = typed {
-        if let Value::Object(map) = value {
-            if map.len() == 1 {
-                if let Some((k, v)) = map.iter().next() {
-                    if k == ty {
-                        return scval_inner_text(v).is_some_and(|text| text == rest);
-                    }
-                }
-                return false;
-            }
-        }
-        // Typed pattern against a bare scalar: compare inner text.
-        return scval_inner_text(value).is_some_and(|text| text == rest);
-    }
-    match scval_inner_text(value) {
-        Some(text) => text == pattern,
-        // A non-scalar topic matches its own compact JSON rendering.
-        None => cmp_rendered(value, pattern),
-    }
-}
-
-// ── Batched webhook body (issue #482) ─────────────────────────────────────────
-
-/// The body of a batched webhook delivery, sent when a receiver enables
-/// `batch_alerts`: `{"alerts": [AlertPayload, …]}`.
-///
-/// The JSON Schema for this type is published as `docs/alert-batch.schema.json`
-/// and can be printed with `txwatch schema --batch`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct AlertBatch {
-    /// The alerts delivered together in this webhook call, in evaluation order.
-    pub alerts: Vec<AlertPayload>,
-}
+// `AlertBatch` lives in the `payload` submodule and is re-exported from the
+// crate root.
 
 // ── ScVal decoding (issue #266) ───────────────────────────────────────────────
 
@@ -4084,6 +4034,9 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod prop_tests {
+    // Moved next to the code under test in `evaluate`; kept here as a thin
+    // re-export so the test module name stays stable.
+    use super::*;
     use super::*;
     use proptest::prelude::*;
     use txwatch_config::AlertRule;
@@ -5520,6 +5473,8 @@ mod suppressor_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tracker_prop_tests {
+    // Moved next to the code under test in `trackers`; kept here as a thin
+    // re-export so the test module name stays stable.
     use super::*;
     use proptest::prelude::*;
     use txwatch_config::AlertRule;
