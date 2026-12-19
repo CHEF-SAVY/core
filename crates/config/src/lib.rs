@@ -2602,6 +2602,12 @@ pub struct AppConfig {
     /// `poll_interval_seconds`.
     #[serde(default)]
     pub readiness_policy: ReadinessPolicy,
+    /// When `true`, `/readyz` also reports not ready while any webhook
+    /// destination is unhealthy (its last delivery failed after all retries),
+    /// so a delivery outage fails the readiness probe instead of staying
+    /// green while alerts are dropped. Default: `false`.
+    #[serde(default)]
+    pub readiness_include_webhooks: bool,
     /// Optional list of glob patterns for files to include.
     /// Loaded in deterministic order (sorted lexicographically).
     #[serde(default)]
@@ -2650,6 +2656,7 @@ impl Default for AppConfig {
             include_matches: Vec::new(),
             contract_files: std::collections::HashMap::new(),
             readiness_policy: ReadinessPolicy::default(),
+            readiness_include_webhooks: false,
         }
     }
 }
@@ -4107,6 +4114,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,
@@ -4146,6 +4154,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,
@@ -4166,6 +4175,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,
@@ -4262,6 +4272,7 @@ mod tests {
                 max_contracts: None,
                 max_pages_per_cycle: None,
                 readiness_policy: Default::default(),
+                readiness_include_webhooks: false,
                 cursor_file: None,
                 concurrency: None,
                 state_file: None,
@@ -4304,6 +4315,7 @@ mod tests {
             max_contracts: None,
             max_pages_per_cycle: None,
             readiness_policy: Default::default(),
+            readiness_include_webhooks: false,
             cursor_file: None,
             concurrency: None,
             state_file: None,

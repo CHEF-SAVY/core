@@ -56,6 +56,14 @@ groups:
         annotations:
           summary: "Horizon p95 latency on {{ $labels.network }} is above 5s"
 
+      - alert: TxWatchConfigReloadFailed
+        expr: txwatch_config_out_of_sync == 1
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "TxWatch {{ $labels.instance }} rejected its new config"
+          description: "The last config reload failed, so the previous config (and its rules) is still running. Run `txwatch validate` on the file and check the logs."
       - alert: TxWatchRpcErrorRate
         expr: |
           sum by (network, endpoint) (rate(txwatch_rpc_request_duration_seconds_count{outcome="error"}[10m]))

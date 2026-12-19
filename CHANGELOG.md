@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `--features metrics` builds again, so the Docker image can be built (#639): `inc_transactions_degraded` gets its count, stale destination series are found through `Collector::collect()`, the CLI calls `serve_metrics` with the arguments it takes, and the documented `readiness_include_webhooks` setting now exists. The metrics server also gives hyper a timer, without which every connection panicked because `header_read_timeout` is set.
+- `txwatch_webhook_destination_unhealthy` is now set from delivery results (1 after a delivery fails all retries, 0 after a success) and keeps each destination's index in the contract's list even when severity or rule-type filters skip an earlier destination. A reload that removes a destination deletes its series (#639).
+- The metrics accept loop stops when its shutdown sender is dropped instead of spinning a CPU core, and waits for a connection slot and for shutdown together, so 64 slow clients can no longer delay shutdown by up to 30 s (#640).
 - `watch --watch-config` now watches the directory of every file the config depends on: included files in other directories (e.g. `../shared/*.toml`), and each webhook's `template_file`, `client_cert`, `client_key` and `ca_cert`. Templates and certificates are also checked for changes, so renewing a certificate triggers a reload. The set of watched directories is updated after every reload (#631).
 - An invalid `RUST_LOG` is no longer silently replaced by `info`: a warning names the bad value and the parse error. An unset or empty `RUST_LOG` still means `info` with no warning (#633).
 - On Windows a second Ctrl-C now forces an immediate exit with code 130, as on Unix; previously later presses were swallowed. Both platforms share the same shutdown logic and messages (#634).
@@ -19,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `txwatch status [--format json] [--stale-after SECONDS]` shows each contract's cursor, ledger, last successful poll and its age, open `NoActivity` incidents and active cooldowns from the state file, without taking the lock, and exits 1 when a contract is stale. The state file gains a `polled_at` map (Unix seconds per contract), written at most once a minute per contract; older files load unchanged (#638).
+- `readiness_include_webhooks = true` makes `/readyz` fail while any webhook destination is unhealthy (#639).
+- Config reload metrics (#641): `txwatch_config_reloads_total{outcome="success"|"failure"}`, `txwatch_config_last_reload_success_timestamp_seconds`, and `txwatch_config_out_of_sync`, which stays at 1 while a rejected reload leaves the previous config running. A `TxWatchConfigReloadFailed` alert rule is added to `deploy/prometheus/txwatch-alerts.yml` (and the Helm chart's PrometheusRule).
 - `FunctionCalled` argument matching: `args = [{ index = 1, eq = "G…" }]` matches decoded invocation parameters (Address, Symbol, integer and String `ScVal`s); decoded invocations are included in the alert payload as `function_args` (#266).
 - `Rate { rule, count, window_seconds }` alert rule: fires when the wrapped rule matches at least `count` times within a sliding `window_seconds` window per contract, emitting one alert per breach with the observed count (#267).
 - `Memo { memo_type, equals | prefix }` alert rule: matches transaction memos by type and exact value or text prefix, with validation (#268).
