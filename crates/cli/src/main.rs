@@ -389,6 +389,11 @@ enum Command {
         /// Only report what would be removed, without writing the cursor file
         #[arg(long)]
         dry_run: bool,
+
+        /// Proceed even if another TxWatch instance holds the state lock.
+        /// Edits made while `watch` is running may be overwritten by it.
+        #[arg(long)]
+        force: bool,
     },
 
     /// Show each contract's cursor, ledger, last poll, open incidents and
@@ -1129,7 +1134,7 @@ async fn main() -> Result<()> {
             }
         }
 
-        Command::PruneCursors { dry_run } => {
+        Command::PruneCursors { dry_run, force } => {
             let cfg = load_config(&cli)?;
             let Some(state_path) = cfg.state_path() else {
                 anyhow::bail!("no state_file or cursor_file configured in txwatch config");
