@@ -1085,7 +1085,7 @@ async fn main() -> Result<()> {
                     } else if let Some(ledger_seq) = ledger {
                         // Convert ledger sequence to a Horizon TOID paging token: ledger << 32.
                         let client = build_client().context("failed to build HTTP client")?;
-                        let horizon_base = contract.network.horizon_base_url();
+                        let horizon_base = poll_base_url(contract);
                         let root_url = format!("{}/", horizon_base.trim_end_matches('/'));
                         let root: serde_json::Value = client
                             .get(&root_url)
