@@ -448,6 +448,13 @@ data = [{{ pointer = "/amount", op = "gte", value = "100", note = "x" }}]
 #[test]
 fn rule_types_typo_is_rejected_with_closest_valid_suggestion() {
     let cid = encode_contract_id(&[77u8; 32]);
+// ── Issue #599: EventEmitted accepts more topics than Soroban allows ─────────
+
+#[test]
+fn event_emitted_rejects_more_than_three_topics() {
+    // Soroban events carry at most four topics; `topic` occupies one of them,
+    // so at most three `topics` entries may be supplied.
+    let cid = encode_contract_id(&[80u8; 32]);
     let bad = format!(
         r#"
 [network]
@@ -461,6 +468,13 @@ rule_types = ["LargeTransfr"]
 
 [[contracts.rules]]
 type = "AnyTransaction"
+label = "too-many-topics"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "EventEmitted"
+topic = "transfer"
+topics = ["a", "b", "c", "d"]
 "#
     );
     let err = parse_toml_str(&bad).unwrap_err().to_string();
@@ -504,5 +518,180 @@ type = "AnyTransaction"
         parse_toml_str(&ok)
             .unwrap_or_else(|e| panic!("rule type '{name}' should be accepted, got: {e}"));
     }
+        err.contains("topics") && err.contains("3"),
+        "expected an error mentioning the three-topic limit, got: {err}"
+    );
+}
+
+#[test]
+fn event_emitted_accepts_three_topics() {
+    let cid = encode_contract_id(&[81u8; 32]);
+    let ok = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "three-topics"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "EventEmitted"
+topic = "transfer"
+topics = ["a", "b", "c"]
+"#
+    );
+    parse_toml_str(&ok).expect("three topics plus `topic` is the Soroban maximum");
+}
+
+// ── Issue #600: legacy and current SourceAccount fields must not be mixed ────
+
+fn source_account_toml(cid: &str, extra: &str) -> String {
+    format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "source-account"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "SourceAccount"
+accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+{extra}
+"#
+    )
+}
+
+#[test]
+fn source_account_rejects_accounts_with_allow() {
+    let cid = encode_contract_id(&[82u8; 32]);
+    let bad = source_account_toml(
+        &cid,
+        r#"allow = ["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"]"#,
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("accounts") && err.contains("allow"),
+        "expected an error naming both 'accounts' and 'allow', got: {err}"
+    );
+}
+
+#[test]
+fn source_account_rejects_accounts_with_deny() {
+    let cid = encode_contract_id(&[83u8; 32]);
+    let bad = source_account_toml(
+        &cid,
+        r#"deny = ["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"]"#,
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("accounts") && err.contains("deny"),
+        "expected an error naming both 'accounts' and 'deny', got: {err}"
+    );
+}
+
+#[test]
+fn source_account_rejects_accounts_with_alert_unless() {
+    let cid = encode_contract_id(&[84u8; 32]);
+    let bad = source_account_toml(
+        &cid,
+        r#"alert_unless = ["GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"]"#,
+    );
+    let err = parse_toml_str(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("accounts") && err.contains("alert_unless"),
+        "expected an error naming both 'accounts' and 'alert_unless', got: {err}"
+    );
+}
+
+// ── Issue #601: `deny` deprecation advice must point at `mode = "in"` ────────
+
+#[test]
+fn deny_deprecation_warning_suggests_mode_in() {
+    let cid = encode_contract_id(&[85u8; 32]);
+    let cfg = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "deny-deprecated"
+webhook_url = "https://example.com/hook"
+
+[[contracts.rules]]
+type = "SourceAccount"
+deny = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+"#
+    );
+    let warnings = parse_toml_str_with_warnings(&cfg).expect("deny should still parse");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("deny") && joined.contains(r#"mode = "in""#),
+        "expected a deprecation warning suggesting `mode = \"in\"`, got: {joined}"
+    );
+}
+
+// ── Issue #602: NoActivity shorter than two poll intervals warns ─────────────
+
+#[test]
+fn no_activity_shorter_than_two_poll_intervals_warns() {
+    let cid = encode_contract_id(&[86u8; 32]);
+    let cfg = format!(
+        r#"
+[network]
+kind = "testnet"
+
+[[contracts]]
+id = "{cid}"
+label = "no-activity"
+webhook_url = "https://example.com/hook"
+poll_interval_seconds = 3600
+
+[[contracts.rules]]
+type = "NoActivity"
+minutes = 1
+"#
+    );
+    let warnings = parse_toml_str_with_warnings(&cfg).expect("config should still parse");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("NoActivity") && joined.contains("poll"),
+        "expected a NoActivity/poll-interval warning, got: {joined}"
+    );
+}
+
+#[test]
+fn no_activity_warning_respects_per_contract_poll_override() {
+    let cid = encode_contract_id(&[87u8; 32]);
+    // Global poll interval is fast, but this contract overrides it to an hour,
+    // so a one-minute threshold is still shorter than two effective intervals.
+    let cfg = format!(
+        r#"
+[network]
+kind = "testnet"
+poll_interval_seconds = 5
+
+[[contracts]]
+id = "{cid}"
+label = "no-activity-override"
+webhook_url = "https://example.com/hook"
+poll_interval_seconds = 3600
+
+[[contracts.rules]]
+type = "NoActivity"
+minutes = 1
+"#
+    );
+    let warnings = parse_toml_str_with_warnings(&cfg).expect("config should still parse");
+    let joined = warnings.join("\n");
+    assert!(
+        joined.contains("NoActivity") && joined.contains("poll"),
+        "expected a NoActivity/poll-interval warning using the override, got: {joined}"
+    );
 }
 }

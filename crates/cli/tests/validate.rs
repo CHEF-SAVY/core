@@ -944,6 +944,11 @@ fn validate_horizon_check_output_includes_contract_attribution() {
 #[test]
 fn validate_json_reports_undeliverable_rule_warnings() {
     const UNDELIVERABLE_CONFIG: &str = r#"
+/// #600: `accounts` combined with the legacy `deny` field must be rejected and
+/// the error must name both conflicting fields.
+#[test]
+fn validate_rejects_source_account_accounts_with_deny() {
+    const CONFLICT_CONFIG: &str = r#"
 poll_interval_seconds = 10
 
 [[contracts]]
@@ -1026,6 +1031,16 @@ webhook_format = "template"
 
     let path = env::temp_dir().join("txwatch_validate_shorthand_template_test.toml");
     fs::write(&path, TEMPLATE_CONFIG).unwrap();
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type     = "SourceAccount"
+  accounts = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+  deny     = ["GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"]
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_source_account_conflict_test.toml");
+    fs::write(&path, CONFLICT_CONFIG).unwrap();
 
     let output = txwatch_bin()
         .args(["--config", path.to_str().unwrap(), "validate"])
@@ -1041,6 +1056,12 @@ webhook_format = "template"
     assert!(
         stderr.contains("[[contracts.webhooks]]"),
         "expected pointer to [[contracts.webhooks]] in:\n{}",
+        "expected exit code 1 for conflicting SourceAccount fields"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("accounts") && stderr.contains("deny"),
+        "expected error naming both conflicting fields in:\n{}",
         stderr
     );
 }
@@ -1051,6 +1072,12 @@ webhook_format = "template"
 fn validate_rejects_misspelled_rule_types_with_suggestion() {
     const MISSPELLED_CONFIG: &str = r#"
 poll_interval_seconds = 10
+/// #602: a `NoActivity` threshold shorter than two effective poll intervals
+/// must produce a warning, while the config still validates successfully.
+#[test]
+fn validate_warns_when_no_activity_threshold_shorter_than_poll_interval() {
+    const SHORT_THRESHOLD_CONFIG: &str = r#"
+poll_interval_seconds = 3600
 
 [[contracts]]
 label       = "Test Contract"
@@ -1068,6 +1095,15 @@ network     = "testnet"
 
     let path = env::temp_dir().join("txwatch_validate_misspelled_rule_types_test.toml");
     fs::write(&path, MISSPELLED_CONFIG).unwrap();
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type    = "NoActivity"
+  minutes = 1
+"#;
+
+    let path = env::temp_dir().join("txwatch_validate_no_activity_warning_test.toml");
+    fs::write(&path, SHORT_THRESHOLD_CONFIG).unwrap();
 
     let output = txwatch_bin()
         .args(["--config", path.to_str().unwrap(), "validate"])
@@ -1089,5 +1125,19 @@ network     = "testnet"
         stderr.contains("LargeTransfer"),
         "expected a suggestion of the closest valid rule type in:\n{}",
         stderr
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for an otherwise valid config:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("NoActivity") && combined.contains("poll_interval_seconds"),
+        "expected a NoActivity poll-interval warning in:\n{}",
+        combined
     );
 }
