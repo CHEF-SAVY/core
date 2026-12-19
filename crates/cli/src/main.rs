@@ -109,9 +109,8 @@ enum WebhookCheckMode {
 /// are the names Stellar Expert uses for mainnet.
 #[derive(Clone, Copy, ValueEnum)]
 enum NetworkArg {
-    Mainnet,
     #[value(alias = "public", alias = "pubnet")]
-    MainnetAlias,
+    Mainnet,
     Testnet,
     Futurenet,
 }
@@ -119,7 +118,7 @@ enum NetworkArg {
 impl NetworkArg {
     fn to_network(self) -> txwatch_config::Network {
         match self {
-            NetworkArg::Mainnet | NetworkArg::MainnetAlias => txwatch_config::Network::Mainnet,
+            NetworkArg::Mainnet => txwatch_config::Network::Mainnet,
             NetworkArg::Testnet => txwatch_config::Network::Testnet,
             NetworkArg::Futurenet => txwatch_config::Network::Futurenet,
         }
