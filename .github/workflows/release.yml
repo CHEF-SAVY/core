@@ -108,7 +108,7 @@ jobs:
           path: txwatch-*.${{ matrix.archive }}
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: txwatch-*.${{ matrix.archive }}
 
@@ -143,7 +143,7 @@ jobs:
           path: txwatch-*.tar.gz
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: txwatch-*.tar.gz
 
@@ -234,7 +234,7 @@ jobs:
             FEATURES=metrics
 
       - name: Attest image provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-name: ghcr.io/${{ github.repository_owner }}/txwatch
           subject-digest: ${{ steps.build.outputs.digest }}
